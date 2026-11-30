@@ -17,6 +17,20 @@ also checks its inputs and raises a clear error for CPU tensors or unsupported G
 
 ## 2. Install
 
+**Prebuilt wheels** (v0.20+; Linux x86_64 and Windows x64, CPython 3.10–3.13, CUDA 13.0, PyTorch 2.14) are attached to
+each [release](https://github.com/Shengboj0324/nvfp4-train-sm120/releases). Install the matching PyTorch first, then
+the wheel; nothing is compiled, and no CUDA toolkit or Visual Studio is needed:
+
+```bash
+pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu130
+pip install nvfp4-train-sm120 --find-links https://github.com/Shengboj0324/nvfp4-train-sm120/releases/expanded_assets/v0.20.0
+pip install "transformers>=4.50" safetensors        # optional: nvfp4.hf and nvfp4.export
+```
+
+A wheel's version names what it was built against (`0.20.0+cu130.torch2.14`) and it requires PyTorch 2.14.x: the
+extension uses PyTorch's C++ ABI. The CUDA 13.0 build needs an NVIDIA driver for CUDA 13.0 or newer (R580+). For
+another PyTorch or CUDA, build from source:
+
 ```bash
 pip install --no-build-isolation .                  # builds csrc/ for sm_120a (2-4 min)
 # or a wheel for deployment:
@@ -36,7 +50,7 @@ training uses gloo.
 Verify an installation on the target machine:
 
 ```bash
-tools/check.sh            # build + 637 tests (~35 s of GPU time); Windows: tools\check.cmd
+tools/check.sh            # build + 1131 tests (~2.5 min of GPU time); Windows: tools\check.cmd
 tools/check.sh release    # + compute-sanitizer (memcheck, racecheck, synccheck, initcheck) + 5-minute soak
 ```
 
@@ -273,7 +287,8 @@ loss = loss + 0.01 * moe.aux_loss             # Switch load-balancing loss (1.0 
 
 ### 3.5 Recipe options (v0.11; two-term activations v0.19)
 
-Process-wide switches, read when a quantizer launches (set them before building / capturing the step):
+Process-wide switches, read when a quantizer launches (set them before building / capturing the step). Since v0.20
+they can also be set per model, saved and restored as one `nvfp4.Recipe` (§3.7):
 
 | Switch | Effect | Default |
 |---|---|---|
@@ -311,6 +326,86 @@ ops.gemm_grouped(a_t, b_t, "k", segs, out_dtype=torch.float32, out=dw, accumulat
 Seeds (`row_sr_seed`, `col_sr_seed`, `rht_seed`) are Python ints or one-element int64 tensors on the
 GPU; a tensor is read by the kernel, so the value can come from a GPU random generator without a host
 sync, and changes on every CUDA-graph replay. Both give bit-identical results for the same value.
+
+### 3.7 Recipes per model (v0.20)
+
+`nvfp4.Recipe` bundles the switches of §3.5 that change what a layer computes (`fprop_terms`, `weight_blocks`,
+`four_six`, `ms_eden`, `ms_eden_dgrad`) into one immutable value that can be given to layers, saved with a
+checkpoint and restored:
+
+```python
+from nvfp4 import Recipe, convert_linears, recipe_of, set_recipe
+convert_linears(model, recipe=Recipe.two_term())   # these layers use it, whatever the rest of the process does
+recipe_of(model)                                   # Recipe(fprop_terms=2, ...): raises if layers disagree
+set_recipe(model, Recipe.nvidia())                 # change it later (or None: follow the process-wide setting)
+json.dumps(recipe_of(model).to_dict())             # {"format": "nvfp4-recipe/1", "fprop_terms": 2, ...}
+Recipe.from_dict(d)                                # unknown fields raise rather than being dropped
+with Recipe(four_six=True): ...                    # the process-wide setting for a scope (or .activate())
+```
+
+| | |
+|---|---|
+| Presets | `Recipe.nvidia()` (= `Recipe()`, NVIDIA's recipe, the default) and `Recipe.two_term()` (v0.19's two-term activations) |
+| Layers without a recipe | `NVFP4Linear(recipe=None)`, the default, follows the process-wide switches (`ops.set_*`, which `Recipe.activate()` sets together), exactly as before v0.20 |
+| Layers with a recipe | use it in forward and backward, bit-identical to the same switches set process-wide (tested for every field, the fused sub-blocks and the weight cache), and leave the process-wide setting as they found it |
+| `torch.compile` | `fprop_terms` and `weight_blocks` are passed to the kernels per call, so layers with different values share a compiled graph (`fullgraph=True`). The other three are read by the quantizer kernels process-wide: a layer whose values differ from the process-wide ones sets them around its forward and backward in eager mode and raises under `torch.compile` — call `recipe.activate()` before compiling |
+| Fused sub-blocks | their linears must share one recipe |
+| Not in a recipe | `ops.set_high_precision` (the BF16 tail flips every layer at once), the performance knobs `set_sm_margin` / `set_dynamic_tiles`; mixture-of-experts layers follow the process-wide recipe |
+
+### 3.8 Hugging Face models (v0.20)
+
+```python
+import torch, nvfp4.hf
+from transformers import AutoModelForCausalLM, AutoTokenizer
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-0.5B", torch_dtype=torch.float32).cuda()
+nvfp4.hf.prepare(model)        # NVFP4 linears (Recipe.two_term), last 2 decoder layers and LM head in BF16,
+                               # SwiGLU MLPs fused; returns the converted names
+# ... train as usual: your loop, Trainer or accelerate, with bf16 autocast ...
+nvfp4.hf.unprepare(model)      # back to nn.Linear (same tensors), e.g. before save_pretrained in BF16
+```
+
+- `prepare(model, recipe=Recipe.two_term(), bf16_last_layers=2, bf16_first_layers=0, skip=(), fuse_mlp=True,
+  **NVFP4Linear options)` converts in place. It finds the decoder layers at `model.model.layers` (Llama, Qwen2,
+  Mistral, Gemma, ...), `transformer.h`, `gpt_neox.layers` and similar; the LM head and the embeddings are never
+  converted, nor are linears whose sizes are not multiples of 128. Parameter names do not change, so `state_dict`,
+  `save_pretrained`, optimizers, gradient checkpointing, DDP and FSDP work as before; the recipe is recorded in
+  `model.config.nvfp4_recipe`.
+- With `fuse_mlp`, MLPs with `gate_proj` / `up_proj` / `down_proj` and a SiLU activation (checked numerically, so
+  transformers' `SiLUActivation` qualifies) run as `nvfp4.fused.swiglu_mlp`: the SwiGLU and its backward inside the
+  quantizers.
+- Tested with randomly initialized Llama and Qwen2 models (conversion, training, the BF16 tail matching the plain
+  model bit for bit, save / load) and by fine-tuning Qwen2.5-0.5B (RESULTS.md §10). GPT-2's `Conv1D` layers are not
+  converted.
+- `examples/hf_finetune.py` is a complete fine-tuning script (NVFP4 or BF16, BF16 tail, evaluation, export).
+
+### 3.9 Exporting for 4-bit inference: vLLM, TensorRT-LLM, SGLang (v0.20)
+
+A trained model can be written as an NVFP4 checkpoint in NVIDIA ModelOpt's format, which vLLM serves with its NVFP4
+W4A4 kernels (on RTX 50 since vLLM 0.10.1), as do TensorRT-LLM and SGLang:
+
+```python
+calib = [{"input_ids": batch} for batch in some_real_batches]    # a few dozen batches of real text
+nvfp4.hf.export_vllm(model, "out-nvfp4", calib, tokenizer=tok)   # a prepared, trained transformers model
+# vllm serve out-nvfp4     (vLLM reports quantization=modelopt_fp4)
+```
+
+or, for any model, `nvfp4.export.calibrate` → `modelopt_state_dict` → `save_checkpoint` (see the module docstring).
+
+| | |
+|---|---|
+| Weights | each `NVFP4Linear`'s weight exactly as its training forward quantized it (16×16 or 1×16 blocks, Four Over Six): `weight` (E2M1 codes, even element in the low nibble), `weight_scale` (E4M3 block scales), `weight_scale_2` (FP32 tensor scale). Projections that servers fuse into one GEMM (q / k / v, gate / up) must share one tensor scale, so they are quantized with the group's largest amax, as ModelOpt does |
+| Activations | `input_scale` = calibrated amax / (6 · 448): the server quantizes activations with this static tensor scale and dynamic 16-element block scales, in one NVFP4 term. `calibrate` runs the fused sub-blocks unfused so that it sees every linear's input |
+| Other parameters | embeddings, norms, the LM head and the BF16 layers in BF16; the BF16 linears are listed in `ignore` / `exclude_modules` |
+| Files | `model.safetensors` (sharded above 4 GB, with an index), `config.json` with `quantization_config` (and the training recipe under `nvfp4_recipe`), `hf_quant_config.json`, the generation config and the tokenizer |
+| Checked | in vLLM 0.31 on an RTX 5090 Laptop GPU (CUTLASS NVFP4 kernel): per layer, vLLM computes with exactly the exported weights and the same activation block scales; activation elements agree except at E2M1 rounding ties (0.1–0.2% of them, about as often as vLLM's own kernel and its own reference implementation disagree). End to end see RESULTS.md §10 |
+| Not exported | mixture-of-experts experts (`nvfp4.moe`), the KV cache (stays BF16) |
+
+**Two-term models are served with one term.** No server implements two-term activations, so a model trained with
+`Recipe.two_term()` runs its forward with single-term activations when served in 4 bits. Measure the served model
+(`tools/vllm_eval.py` scores a checkpoint's validation loss in vLLM); if 4-bit serving is the goal, compare with a
+model trained with `Recipe.nvidia()`, or serve the trained model in BF16 (`unprepare` + `save_pretrained`). On
+the Qwen2.5-0.5B fine-tune (RESULTS.md §10) the two-term model was 1.6% better in its own forward and 0.4% worse
+than the one-term-trained model as vLLM served it.
 
 ## 4. Behaviour you can rely on
 
@@ -359,6 +454,9 @@ sync, and changes on every CUDA-graph replay. Both give bit-identical results fo
 | Attention | `nvfp4.attention` saves the dequantized q, k, v (default backward) or 8-bit copies in two layouts (`backward="8bit"`), as much memory as the BF16 tensors SDPA saves, plus the output; `torch.compile` traces it as custom ops. |
 | Version changes | v0.8 changed the stochastic-rounding generator (one hash per element pair) and quantizes fp32 output gradients without first rounding them to bf16: gradients are not bit-identical to v0.7's for the same seed (forward results are). |
 | Precision recipe | Keep embeddings, the LM head and the last 1–2 blocks in BF16. Measured quality gap at 124M / 507M parameters: +1.0–1.4% validation loss, constant over training; at 124M over three seeds +0.019 ± 0.002 nats (+1.28%) (RESULTS.md §4–5). `ops.set_fprop_terms(2)` halves it (+0.70%, −3.3% tokens/s, RESULTS.md §4.3); so does training the last 10% of steps with `ops.set_high_precision(True)` (+0.62%, RESULTS.md §4.2; serve such a model in BF16); both: +0.47% ± 0.14. Validate on your own model before relying on it. |
+| Recipes (v0.20) | `nvfp4.Recipe` per layer or process; record `recipe_of(model).to_dict()` with checkpoints (§3.7). Kernel-level switches that differ per layer are eager-only |
+| Hugging Face (v0.20) | `nvfp4.hf.prepare` / `unprepare` (§3.8); parameter names unchanged |
+| Serving (v0.20) | `nvfp4.hf.export_vllm` writes a ModelOpt NVFP4 checkpoint for vLLM / TensorRT-LLM / SGLang; served activations are one-term with static calibrated scales (§3.9) |
 | Throughput | Gains grow with width: GPT block fwd+bwd 1.8× BF16 at d=768, 2.7× at d=2048, 3.2× at d=4096 (3.5× for micro-batches after the first with the weight cache); Llama block 2.1–3.3× (3.6×) on an RTX 5090 Laptop GPU. |
 
 ## 6. Operating on a laptop / workstation

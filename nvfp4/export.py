@@ -159,10 +159,15 @@ def modelopt_state_dict(model: torch.nn.Module, input_amax: dict[str, torch.Tens
         if lin.bias is not None:
             sd[f"{name}.bias"] = lin.bias.detach().to(dtype).cpu()
     skip = {f"{n}.weight" for n in lins} | {f"{n}.bias" for n in lins}
+    seen = set()  # tied parameters (an LM head sharing the embedding) are written once, under the first name
     for k, v in model.state_dict().items():
         if k in skip or k.endswith("._extra_state"):
             continue
         v = v.detach()
+        key = (v.untyped_storage().data_ptr(), v.storage_offset(), tuple(v.shape), tuple(v.stride()), v.device)
+        if v.numel() and key in seen:
+            continue
+        seen.add(key)
         sd[k] = (v.to(dtype) if v.is_floating_point() else v).cpu().clone()
     excluded = sorted(n for n, m in mods.items() if type(m) is torch.nn.Linear)
     return sd, quantized, excluded

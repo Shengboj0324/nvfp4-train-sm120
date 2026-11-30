@@ -14,9 +14,9 @@ the last ``bf16_last_layers`` decoder layers (default 2). Linear layers whose si
 they are. The parameter names do not change, so ``state_dict`` / ``save_pretrained`` / ``load_state_dict`` and
 optimizers work as before, and the recipe is recorded in ``model.config.nvfp4_recipe``.
 
-Tested with Llama, Qwen2 and Mistral style models (``model.model.layers`` with ``self_attn.{q,k,v,o}_proj`` and
-``mlp.{gate,up,down}_proj``). Other architectures get their eligible ``nn.Linear`` layers converted, without the
-fused MLP. GPT-2's ``Conv1D`` layers are not converted.
+Tested with Llama and Qwen2 models (``model.model.layers`` with ``self_attn.{q,k,v,o}_proj`` and
+``mlp.{gate,up,down}_proj``, the layout Mistral, Gemma and most decoder LMs share). Other architectures get their
+eligible ``nn.Linear`` layers converted, without the fused MLP. GPT-2's ``Conv1D`` layers are not converted.
 """
 from __future__ import annotations
 

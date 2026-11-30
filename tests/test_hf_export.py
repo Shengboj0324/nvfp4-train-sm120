@@ -182,8 +182,11 @@ def test_served_model_matches_trained_forward(arch, tmp_path):
     assert cfg["nvfp4_recipe"] == Recipe().to_dict() and cfg["model_type"] == arch
     hq = json.load(open(os.path.join(tmp_path, "hf_quant_config.json")))
     assert hq["quantization"]["quant_algo"] == "NVFP4"
-    if arch == "qwen2":  # biases of q / k / v are exported
+    if arch == "qwen2":  # biases of q / k / v are exported; the tied LM head is not written twice
         assert "model.layers.0.self_attn.q_proj.bias" in sd
+        assert "model.embed_tokens.weight" in sd and "lm_head.weight" not in sd
+    else:
+        assert "lm_head.weight" in sd
 
 
 @requires_sm120

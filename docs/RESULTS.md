@@ -23,6 +23,7 @@ There are three versions of the stack ([DESIGN.md](DESIGN.md) has the details):
   `torch.compile`, CUDA graphs, DDP and FSDP2. v0.5 adds a three-seed quality study (§4.1).
 - **v0.9 – v0.11** add 8-bit attention (§7), the 2026 recipe options and a BF16-tail switch with a
   three-seed ablation (§2.4, §4.2), and mixture-of-experts layers (§8).
+- **v0.20** adds Hugging Face models and the 4-bit export, with a fine-tune of Qwen2.5-0.5B served in vLLM (§10).
 
 Raw data sits next to each table: `bench/results/*.json` and `experiments/results/**`.
 Every benchmark checks correctness against the fp64 reference before timing. Timings are the
@@ -932,6 +933,40 @@ findings) and the 5-minute soak (13,345 iterations, 6,675 bit-exact replays) pas
   default exact backward (`backward="bf16"`; forward alone 0.38–1.15×, faster only from 4k tokens) and
   0.77–0.88× with `backward="8bit"`, against 1.07–1.12× on the laptop. It was tuned on the laptop and the
   5090; this part's 200 W budget and SDPA's relative speed leave no margin.
+
+## 10. Hugging Face fine-tuning and 4-bit serving in vLLM (v0.20, `experiments/results/v0.20_qwen05/`)
+
+Qwen2.5-0.5B (24 layers, d = 896, d_ff = 4864, tied embeddings), continued pretraining on TinyStories with
+`examples/hf_finetune.py`: 300 steps of 8 × 512 tokens (2.5M tokens), AdamW, lr 5e-5 cosine, bf16 autocast, fp32
+master weights; NVFP4 via `nvfp4.hf.prepare` (154 linears in NVFP4, the last two decoder layers, embeddings and LM
+head in BF16, fused SwiGLU MLPs, fused wgrad accumulation, weight cache). Validation: 64 windows of 512 tokens. One
+seed. Then each model exported (`nvfp4.hf.export_vllm`, 16 calibration batches) and scored in vLLM 0.31 on the
+same windows (`tools/vllm_eval.py`; vLLM reports `modelopt_fp4` and runs its CUTLASS NVFP4 kernel).
+
+| Training | tokens/s | val loss, own forward | gap vs BF16 | one-term 4-bit forward | **served by vLLM in 4 bits** | its BF16 forward (PyTorch / vLLM) |
+|---|---|---|---|---|---|---|
+| BF16 | 12.2k | 1.4146 | — | | | 1.4146 / 1.4143 |
+| NVFP4, `Recipe.two_term()` | 14.8k (1.21×) | 1.4387 | +1.7% | 1.4661 | **1.4797** | 1.4486 / 1.4487 |
+| NVFP4, `Recipe.nvidia()` | 15.4k (1.26×) | 1.4620 | +3.4% | 1.4620 | **1.4737** | 1.4536 / 1.4535 |
+
+Before training (step 0) the converted models score 2.018 (two-term) and 2.092 (one-term) against BF16's 1.872:
+converting a BF16-pretrained model costs 8–12% at first, and fine-tuning in NVFP4 recovers most of it.
+
+- **vLLM computes what PyTorch computes.** Exported in BF16, all three models score in vLLM what they score in
+  PyTorch to 3–4 decimals. In 4 bits, vLLM's loss is 0.012–0.014 above the model's own one-term NVFP4 forward: static
+  activation scales from 16 calibration batches (coarser than the per-call dynamic scale the training forward
+  uses) and the shared tensor scale of the fused q / k / v and gate / up groups. Per layer, vLLM's kernels compute
+  with exactly the exported weights and the same activation block scales (DESIGN.md §8.3).
+- **Two terms train better, and serve in one.** The two-term model is 1.6% better in its own forward, but a server
+  runs it with one-term activations, where it is 0.4% worse than the model trained for that forward (1.4797 vs
+  1.4737; one seed, within run-to-run noise at GPT-124M scale). For 4-bit serving, train with the forward the server
+  runs (`Recipe.nvidia()`); for the best trained model, two terms, served in BF16 or with a two-term-capable kernel.
+- **Speed at a narrow width.** At d = 896 NVFP4 is 1.21–1.26× BF16's throughput for the whole training step
+  (attention, the 151,936-token vocabulary's LM head and loss, and the BF16 layers unchanged); wider models gain more
+  (§3).
+- The export of the two-term model is 764 MB (BF16: 954 MB). The vocabulary's embedding dominates at this size and
+  stays BF16; v0.20 also stopped writing a tied LM head a second time (−272 MB here; the vLLM scores are unaffected,
+  vLLM ties them on load).
 
 ## Reproduce
 

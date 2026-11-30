@@ -1,7 +1,7 @@
 # nvfp4-train-sm120
 
 **NVFP4 (4-bit) training kernels and PyTorch layers for consumer Blackwell GPUs (RTX 50-series, `sm_120a`),
-with 8-bit flash attention and NVFP4 mixture-of-experts.**
+with 8-bit flash attention, NVFP4 mixture-of-experts, Hugging Face integration and 4-bit export for vLLM.**
 
 `nvfp4` is a CUDA extension plus a thin PyTorch layer. It runs the forward, input-gradient (dgrad) and
 weight-gradient (wgrad) GEMMs of linear layers on the FP4 tensor cores, using NVIDIA's NVFP4 training
@@ -9,10 +9,12 @@ recipe (E2M1 values, E4M3 scales per 16 elements, an FP32 tensor scale, 16×16 w
 Hadamard transform and stochastic rounding on gradients). Everything a training step needs around the
 GEMMs is built in: fused quantizers, a GEMM epilogue for bias and residual, fused norm / activation
 sub-blocks, attention and MoE. Every quantizer output is bit-exact against a pure-PyTorch executable
-spec ([`nvfp4/reference.py`](nvfp4/reference.py)).
+spec ([`nvfp4/reference.py`](nvfp4/reference.py)). Hugging Face models convert in one call, and a trained
+model exports as an NVFP4 checkpoint that vLLM, TensorRT-LLM and SGLang serve in 4 bits.
 
 ```
-pip install --no-build-isolation .      # builds nvfp4._C for sm_120a (CUDA >= 12.8)
+pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu130
+pip install nvfp4-train-sm120 --find-links https://github.com/Shengboj0324/nvfp4-train-sm120/releases/expanded_assets/v0.20.0
 python -c "import nvfp4; print(nvfp4.available())"
 ```
 
@@ -76,6 +78,10 @@ Requirements:
 - a CUDA build of PyTorch (tested with 2.14.1+cu130 and 2.11 on Linux, 2.11.0+cu128 and 2.7.1+cu128 on Windows);
 - Python ≥ 3.10.
 
+**Prebuilt wheels** (v0.20+): Linux x86_64 and Windows x64, CPython 3.10–3.13, built for CUDA 13.0 and PyTorch
+2.14, are attached to each [release](https://github.com/Shengboj0324/nvfp4-train-sm120/releases) (commands above;
+a wheel requires PyTorch 2.14.x and a driver for CUDA 13.0). For other versions, build from source:
+
 ```bash
 # Linux / WSL2
 sudo tools/setup_wsl.sh                  # optional: CUDA 13.0 toolkit + venv with PyTorch cu130 in ~/nvfp4
@@ -126,7 +132,9 @@ moe = MoE(d=1024, d_ff=2816, n_experts=8, top_k=2, activation="swiglu").cuda()  
 convert_linears(moe, fuse_wgrad_accumulation=True)
 y = moe(x); loss = loss + 0.01 * moe.aux_loss
 
-# 6. Recipe switches (process-wide, read at kernel launch)
+# 6. Recipes: per layer / model, saved with a checkpoint (or process-wide: Recipe.activate, ops.set_*)
+from nvfp4 import Recipe
+convert_linears(model, recipe=Recipe.two_term())   # nvfp4.recipe_of(model).to_dict() -> JSON
 ops.set_fprop_terms(2)           # two-term forward activations Q(x) + Q(x - Q(x)): half the loss gap, -3% tokens/s
 ops.set_high_precision(True)     # BF16 tail: NVFP4 layers compute in BF16 from here on (flip back any time)
 ops.set_ms_eden(True)            # MS-EDEN wgrad operands (64-point RHT, unbiased scale-level SR)
@@ -134,7 +142,12 @@ ops.set_ms_eden(True, dgrad=True)  # ... and dgrad operands (dY and W^T rotated 
 ops.set_four_six(True)           # Four Over Six block scales on round-to-nearest operands
 ops.set_weight_blocks("1d")      # 1x16 weight blocks + re-quantized dgrad weight (default "2d")
 
-# 7. Low-level ops
+# 7. Hugging Face models, and 4-bit export for vLLM / TensorRT-LLM / SGLang (NVIDIA ModelOpt NVFP4 format)
+import nvfp4.hf
+nvfp4.hf.prepare(hf_model)                          # Llama / Qwen / Mistral...: NVFP4 linears, fused SwiGLU
+nvfp4.hf.export_vllm(hf_model, "out", calib_batches, tokenizer=tok)   # then: vllm serve out
+
+# 8. Low-level ops
 qa = ops.quantize(a)                                   # NVFP4Tensor(data u8 [M, K/2], scales e4m3-as-u8 [M, K/16], gdec fp32)
 qb, qbt = ops.quantize_dual(b, block_2d=True)          # b and bᵀ from one read
 d = ops.gemm(qa, qb, torch.bfloat16, bias=bias, residual=r)  # r + a @ bᵀ + bias
@@ -144,6 +157,9 @@ y = ops.gemm_grouped(qa, qw_stacked, "m", tile_group, group_rows=N)  # per-group
 | Module | Public surface |
 |---|---|
 | [`nvfp4.linear`](nvfp4/linear.py) | `NVFP4Linear`, `convert_linears`, `WeightQuantCache`, `invalidate_weight_caches` |
+| [`nvfp4.recipe`](nvfp4/recipe.py) | `Recipe` (`.nvidia()`, `.two_term()`, `.to_dict()` / `.from_dict()`, `.activate()`, `with`), `set_recipe`, `recipe_of` |
+| [`nvfp4.hf`](nvfp4/hf.py) | `prepare`, `unprepare`, `export_vllm`, `decoder_layers` (Hugging Face transformers models) |
+| [`nvfp4.export`](nvfp4/export.py) | `calibrate`, `modelopt_state_dict`, `save_checkpoint`, `quantize_weight`, `dequantize`, `served_linear` |
 | [`nvfp4.fused`](nvfp4/fused.py) | `layernorm_linear`, `layernorm_mlp`, `gelu_mlp`, `rmsnorm_linear`, `rmsnorm_swiglu_mlp`, `swiglu_mlp` |
 | [`nvfp4.attention`](nvfp4/attention.py) | `attention(q, k, v, *, causal, scale, smooth_k, backward)` (falls back to SDPA outside its coverage) |
 | [`nvfp4.moe`](nvfp4/moe.py) | `MoE(d, d_ff, n_experts, top_k, activation, normalize_weights, bias, capacity_factor, shared_d_ff, ep_group, ep_node_size)`, `.to_nvfp4(...)`, `.aux_loss`, `.last_counts`, `.last_dropped`, `.bf16_impl`, `.ep_dispatch` / `.ep_chunks` / `.ep_wire` / `.ep_wire_grad` / `.ep_wire_return` / `.ep_serial` / `.ep_dynamic_tiles` / `.ep_overlap`; `ignore_expert_parameters_in_ddp`, `scale_expert_grads` |
@@ -247,15 +263,26 @@ nvfp4/fused.py          fused transformer sub-blocks (autograd functions)
 nvfp4/attention.py      attention() with both backwards and the SDPA fallback
 nvfp4/moe.py            MoE layer: routing, deterministic dispatch / combine, grouped NVFP4 expert MLPs
 nvfp4/_bf16_grouped.py  grouped BF16 GEMMs (Triton) for the MoE layer's high-precision path
-tests/                  1031 tests: bit-exact vs spec, autograd, compile / graphs, DDP / FSDP, MoE, attention
+nvfp4/recipe.py         Recipe: per-layer numerics, serialization, scoped activation
+nvfp4/hf.py             Hugging Face transformers: prepare / unprepare / export_vllm
+nvfp4/export.py         4-bit checkpoint export (NVIDIA ModelOpt NVFP4 format: vLLM, TensorRT-LLM, SGLang)
+examples/               hf_finetune.py: fine-tune a Hugging Face model in NVFP4 and export it
+tests/                  1131 tests: bit-exact vs spec, autograd, compile / graphs, DDP / FSDP, MoE, attention,
+                        recipes, Hugging Face models, export
 bench/, experiments/    benchmarks and pretraining runs, each with results/ (raw JSON / JSONL)
-tools/                  build, check, guard, sanitize, soak, WSL setup, Runpod session script
+tools/                  build, check, guard, sanitize, soak, WSL setup, Runpod / Docker session scripts,
+                        vllm_eval.py (validation loss of a checkpoint as vLLM serves it)
 docs/                   USAGE.md, DESIGN.md, RESULTS.md, research/ (survey of open problems, Nov 2026)
 ```
 
 ## Limitations
 
 The full list is in [DESIGN.md §6](docs/DESIGN.md#6-known-limitations-and-next-steps).
+
+- **4-bit serving uses one activation term.** Servers have no two-term activations, so a model trained with
+  `Recipe.two_term()` serves in 4 bits with single-term activations: on the Qwen2.5-0.5B fine-tune it is 1.6%
+  better than a one-term-trained model in its own forward and 0.4% worse when served by vLLM (RESULTS.md §10).
+  MoE experts are not exported.
 
 - **Locked-clock GEMM efficiency.** At locked clocks the GEMM keeps the tensor pipe 71% busy, vs
   cuBLASLt's ~90%. At real clocks it is ahead of cuBLASLt on every benchmarked shape.

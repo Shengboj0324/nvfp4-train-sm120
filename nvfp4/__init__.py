@@ -18,7 +18,7 @@ from nvfp4.ops import (NVFP4Tensor, available, gelu_backward_quantize_dual, gelu
                        layernorm_quantize_dual, norm_backward, quantize, quantize_dual, rmsnorm_quantize_dual,
                        swiglu_backward_quantize_dual, swiglu_quantize_dual)
 
-__version__ = "0.19.0"
+__version__ = "0.20.0"
 __all__ = ["reference", "attention", "MoE", "NVFP4Tensor", "NVFP4Linear", "Recipe", "WeightQuantCache", "available",
            "convert_linears", "recipe_of", "set_recipe",
            "invalidate_weight_caches", "gelu_backward_quantize_dual", "gelu_mlp", "norm_backward", "swiglu_mlp",

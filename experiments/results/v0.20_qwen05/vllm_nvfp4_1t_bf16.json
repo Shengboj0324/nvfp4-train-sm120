@@ -1,0 +1,6 @@
+{
+  "checkpoint": "runs/qwen05/nvfp4_1t/bf16",
+  "quantization": null,
+  "tokens": 32704,
+  "val_loss": 1.453449480549545
+}

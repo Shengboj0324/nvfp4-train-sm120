@@ -881,6 +881,9 @@ Every benchmark checks correctness against the reference before it times anythin
 
 ## 6. Known limitations and next steps
 
+Done in v0.20: deployment. Per-layer recipes that are saved with a model (`nvfp4.Recipe`, §8.1), Hugging Face
+models in one call (`nvfp4.hf`, §8.2), export as an NVFP4 checkpoint that vLLM / TensorRT-LLM / SGLang serve in 4
+bits, checked in vLLM (`nvfp4.export`, §8.3), and prebuilt wheels for Linux and Windows (§8.4).
 Done in v0.19: where the GPT-124M gap comes from (three quarters the forward GEMM's activations,
 §2.2) and two-term forward activations that halve it (+1.34% → +0.70%, −3.3% tokens/s); an 8-bit
 attention backward on FP16 MMAs, more accurate than the exact backward (§7.2).
@@ -1176,3 +1179,85 @@ run_attn8_v019.sh`) the v0.19 backward costs +0.15% val loss against BF16 attent
 +0.52%), the default exact backward +0.01%; SDPA's two seeds are themselves 0.5% apart, so neither difference
 is resolved, and all three train at 65.5–66.0k tokens/s. The default stays the exact backward: the 8-bit one
 is not faster at this size, and its gain (deterministic, smaller per-layer errors) does not show in the loss.
+
+## 8. Deployment (v0.20)
+
+### 8.1 Recipes per layer (`nvfp4/recipe.py`)
+
+Until v0.19 every numerics choice was a process-wide switch (`ops.set_*`): a model's recipe lived in the script that
+trained it, two models in one process could not differ, and nothing recorded what a checkpoint was trained with.
+`Recipe` is a frozen dataclass of the five switches that change results; a layer holds one (`NVFP4Linear.recipe`)
+or None, meaning "the process-wide switches", which keeps every earlier behaviour.
+
+The switches split by where they are read. `fprop_terms` and `weight_blocks` are read in Python, by the layer, and
+are now passed down per call (`_NVFP4LinearFn` arguments, the fused sub-blocks' `cfg`, `dgrad_weight_operand(...,
+blocks=)`; the weight cache keys on the layer's blocks). `four_six`, `ms_eden` and `ms_eden_dgrad` are read by
+the quantizer kernels from host-side atomics at launch (`csrc/quantize.cu`); threading them through every op
+signature would change the custom-op schemas `torch.compile` traces, so instead a layer whose values differ from the
+process-wide ones sets them around its forward and its backward (the autograd functions keep the triple in `ctx`)
+and restores them. In eager mode that is exact (tested bit for bit against the process-wide path, every field,
+fused sub-blocks included). Under `torch.compile` a set would be a graph break inside the traced region, so it
+raises with the remedy (activate the recipe before compiling); matching values cost nothing and trace with
+`fullgraph=True`.
+
+### 8.2 Hugging Face models (`nvfp4/hf.py`)
+
+`prepare` is `convert_linears` with NVIDIA's choice of BF16 layers (the last two decoder layers, the LM head, the
+embeddings) located in a transformers model, plus the fused SwiGLU MLP, installed as an instance `forward` on the
+model's MLP modules so the module tree and parameter names stay as they were (state dicts, `save_pretrained`,
+optimizers and FSDP wrap policies are unaffected; `unprepare` removes it). The activation is recognized by value on
+a probe tensor rather than by class (transformers 5 wraps SiLU as `SiLUActivation`).
+
+### 8.3 Export (`nvfp4/export.py`)
+
+Format: NVIDIA ModelOpt's NVFP4 checkpoint, the one vLLM (`modelopt_fp4`), TensorRT-LLM and SGLang all load:
+per linear `weight` (uint8 E2M1 pairs, even element in the low nibble — the same packing as the kernels and
+`reference.quantize`), `weight_scale` (float8_e4m3fn [N, K/16], row-major; vLLM swizzles it at load),
+`weight_scale_2` and `input_scale` (fp32 scalars), dequantized as e2m1 · weight_scale · weight_scale_2. Both
+scale conventions are plain decode scales, the same as the library's `gdec`, so a weight's export is the training
+forward's own quantization byte for byte (`reference.quantize` with the layer's recipe; 2D blocks are stored as
+their rows, and Four Over Six's tensor scale 6 · 256 / amax is just another decode scale).
+
+One exception. vLLM fuses q / k / v and gate / up into one GEMM with one tensor scale, takes the max of the shards'
+`weight_scale_2` and does not rescale the block scales, so shards exported with different tensor scales would be
+dequantized wrongly. Each such group is therefore quantized with the group's largest amax (ModelOpt does the same):
+a second rounding of those weights, about as accurate as the training quantization (tested: mean squared error
+within 1.5× of it).
+
+Activations: servers quantize them with a static tensor scale (`input_scale` = amax / (6 · 448)) and dynamic
+block scales. `calibrate` records each layer's input amax with forward pre-hooks; two details matter for an
+exact match with the training forward:
+
+- the amax of the bf16 activations the layer quantizes, not of an fp32 input (bf16 rounding of the max can change
+  the tensor scale, and with it block scales; measured per layer: 0.6–1.7% relative output error before, 0.17%
+  — the bf16 output rounding — after);
+- the fused sub-blocks call the kernels directly, so hooks on their linears never fire: `calibrate` runs them as
+  their unfused composition (`fused.unfused()`, which calls each linear as a module), the same mechanism as the
+  BF16 tail.
+
+Checked in vLLM 0.31 (CUDA 13 build) on the RTX 5090 Laptop GPU: it loads the export as `modelopt_fp4` and runs
+`CutlassNvFp4LinearKernel`. Feeding one exported layer's tensors through vLLM's own `scaled_fp4_quant` and
+`cutlass_scaled_fp4_mm` on the same bf16 input: the GEMM agrees with fp32 math on the dequantized operands to
+0.17% (its bf16 output), the activation block scales are identical, and the activation codes are identical except
+at E2M1 rounding ties: vLLM computes x · 1 / (s · (1 / g)) where the library computes x · (g / s), and a value
+within a float rounding of a tie can go either way (0.1–0.2% of elements; a flipped element moves one grid step,
+which is ~1% of a layer's output norm). vLLM's CUDA quantizer and its own Python reference disagree on the same
+fraction of elements, so this is the resolution any re-implementation of the server can be checked at.
+`served_linear` follows vLLM's order of operations.
+
+Whole models amplify such differences: in 4 bits, a perturbation of an activation's last bits flips some
+roundings in the next layer. On a small random model the served computation's per-token log-probs moved by 0.026
+on average just from running the residual stream in bf16 instead of fp32, about what vLLM differs by (0.028), while
+the same model in BF16 matches vLLM to 0.002. End-to-end quality is therefore measured as validation loss in vLLM
+(`tools/vllm_eval.py`; RESULTS.md §10).
+
+### 8.4 Prebuilt wheels (`.github/workflows/wheels.yml`)
+
+The extension links PyTorch's C++ libraries, so a wheel is tied to the PyTorch minor release it was compiled
+against; the wheels carry it in their local version (`+cu130.torch2.14`) and require `torch>=2.14,<2.15`
+(`NVFP4_LOCAL_VERSION`, `NVFP4_TORCH_REQ` in setup.py). The driver entry point for TMA descriptors is resolved
+through the runtime (`cudaGetDriverEntryPointByVersion`), so the extension does not link `libcuda` and imports on a
+machine without a GPU, which lets CI test each wheel in a fresh environment after checking its SASS for the
+block-scaled MMA. Linux wheels are built in `nvidia/cuda:13.0.2-devel-ubuntu22.04` (glibc 2.35 or newer to run);
+local version labels keep them off PyPI, so they are attached to the GitHub release and installed with
+`--find-links`.

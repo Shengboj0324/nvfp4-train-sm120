@@ -1,0 +1,6 @@
+{
+  "checkpoint": "runs/qwen05/nvfp4_1t/nvfp4",
+  "quantization": "modelopt_fp4",
+  "tokens": 32704,
+  "val_loss": 1.4736928572348373
+}
