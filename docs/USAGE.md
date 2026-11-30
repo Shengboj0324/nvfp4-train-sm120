@@ -394,8 +394,11 @@ vfp4_results:/results" nvidia/cuda:13.0.2-devel-ubuntu24.04 bash -c "apt-get upd
 
 - **Driver:** the CUDA 13.0 image needs a driver for CUDA 13.0 or later (`nvidia-smi` on the host shows
   "CUDA Version: 13.0" or higher); with an older driver use `nvidia/cuda:12.8.1-devel-ubuntu24.04`.
-- **Time:** about 1.5–2.5 hours. Add `-e PHASES="env build tests"` after `--gpus all` for only the build,
-  tests, sanitizers and soak (about 45 minutes), or `-e GPT_STEPS=1000` for shorter training runs.
+- **Time:** about 1–1.5 hours (on an RTX 5090 Laptop: setup 4 min, build 2, tests + sanitizers + soak 8,
+  benchmarks 6, the three 3000-step training runs about 35). Add `-e PHASES="env build tests"` after
+  `--gpus all` for only the first three (about 15 minutes), or `-e GPT_STEPS=1000` for shorter training runs.
+- **Memory:** the build runs one compiler job per 3 GB of free memory in the container (Docker Desktop gives
+  its VM half the host's memory by default).
 - **Results:** `nvfp4_results\session\` (the session log and one log / JSON per step) and
   `nvfp4_results\session.tar.gz`; the TinyStories tokens stay in `nvfp4_results\data` for the next run.
 - **Safety:** every GPU job runs under `tools/guard.py` (§6), which stops it at 84 °C or 90% GPU memory.

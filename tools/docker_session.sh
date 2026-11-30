@@ -13,7 +13,7 @@
 # higher); with an older driver use nvidia/cuda:12.8.1-devel-ubuntu24.04.
 #
 # Environment: PHASES (default "env build tests bench gpt"), GPT_STEPS (3000), SOAK_MINUTES (5), MAX_JOBS (8).
-# Takes about 1.5-2.5 hours with the defaults; PHASES="env build tests" is about 45 minutes. Everything ends
+# Takes about 1-1.5 hours with the defaults on an RTX 5090 Laptop; PHASES="env build tests" about 15 minutes. Everything ends
 # up in /results/session (session.log, one log / json per step) and /results/session.tar.gz; the TinyStories
 # tokens are kept in /results/data, so a second run skips the download.
 set -euo pipefail
