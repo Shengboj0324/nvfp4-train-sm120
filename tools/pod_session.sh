@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# One-shot validation session on a rented multi-GPU Linux machine (e.g. a Runpod pod with 2x RTX 5090),
-# covering what a single laptop GPU cannot: NCCL across real GPUs, and a second sm_120 GPU model.
+# One-shot validation session on a Linux machine with one or more sm_120 GPUs: a rented pod (e.g. Runpod,
+# 2x RTX 5090) or a desktop GPU in a Docker container (tools/docker_session.sh; docs/USAGE.md §6.1). It
+# covers what the development laptop cannot: NCCL across real GPUs, and other sm_120 GPU models.
 #
 #   curl -sSL https://raw.githubusercontent.com/Shengboj0324/nvfp4-train-sm120/main/tools/pod_session.sh | bash
 #   (or: git clone ... && bash tools/pod_session.sh)
@@ -9,8 +10,9 @@
 #   env     GPUs, driver, topology, CUDA toolkit (installs CUDA 13.0 / 12.8 if no nvcc >= 12.8), PyTorch
 #   build   the extension for sm_120a
 #   tests   the full suite (incl. the two-GPU NCCL tests), then sanitizers + 5-minute soak
-#   bench   GEMM, quantizer, GPT-block, Llama-block, attention and long-context benchmarks on this GPU model
-#   gpt     GPT-124M, 3000 steps: BF16 and NVFP4 on one GPU, NVFP4 with DDP over all GPUs (NCCL)
+#   bench   GEMM, quantizer, GPT-block, Llama-block, attention, long-context and two-term forward benchmarks
+#   gpt     GPT-124M, 3000 steps: BF16, NVFP4 and NVFP4 with two-term activations on one GPU, NVFP4 with
+#           DDP over all GPUs (NCCL)
 #   ep      MoE expert parallelism over all GPUs (NCCL): the MoE tests, bench/bench_moe_ep.py (two GPUs; with
 #           four, also all four with two-stage exchanges over pairs of GPUs), bench_moe.py
 #   eprof   bench/profile_moe_ep.py on two GPUs (and four, with nodes of two): where an expert-parallel step's time goes
@@ -89,7 +91,13 @@ PY
 }
 
 do_build() {
-  cd "$REPO" && MAX_JOBS=${MAX_JOBS:-8} python tools/guard.py --log "$OUT/build.csv" -- \
+  # each nvcc job takes up to ~3 GB of host memory: size the parallelism to what is free (containers and
+  # small VMs have far less than the machine), or the guard stops the build when host memory runs out
+  local avail_gb jobs
+  avail_gb=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
+  jobs=$(( avail_gb / 3 )); [ "$jobs" -lt 1 ] && jobs=1; [ "$jobs" -gt 8 ] && jobs=8
+  echo "host memory available ${avail_gb} GB -> MAX_JOBS=${MAX_JOBS:-$jobs}"
+  cd "$REPO" && MAX_JOBS=${MAX_JOBS:-$jobs} python tools/guard.py --log "$OUT/build.csv" -- \
     python setup.py build_ext --inplace > "$OUT/build.log" 2>&1
   local rc=$?
   grep -E "error|registers|spill" "$OUT/build.log" | grep -v "0 bytes spill" | tail -20
@@ -144,6 +152,9 @@ do_bench() {
   [ "$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits -i 0)" -lt 14000 ] && tok=8192
   python tools/guard.py --log "$OUT/bench_long.csv" -- python bench/bench_long_context.py --tokens $tok     --out "$OUT/long_context.json" > "$OUT/bench_long.log" 2>&1 || st=1
   tail -6 "$OUT/bench_long.log"
+  python tools/guard.py --log "$OUT/bench_fprop_terms.csv" -- python bench/bench_fprop_terms.py     --out "$OUT/fprop_terms.json" > "$OUT/bench_fprop_terms.log" 2>&1 || st=1
+  grep -E '"ratio"' "$OUT/bench_fprop_terms.log" | tr -s ' ' | tr '
+' ' '; echo
   return $st
 }
 
@@ -157,6 +168,7 @@ do_gpt() {
   local common=(--precision nvfp4 --steps "$steps" --hp-last 2 --fuse-wgrad --fuse-producers --seed 0)
   python tools/guard.py --log "$OUT/gpt_nvfp4.csv" -- python experiments/train_gpt.py "${common[@]}" \
     --out "$OUT/gpt_nvfp4_1gpu.jsonl" > "$OUT/gpt_nvfp4_1gpu.log" 2>&1 || st=1
+  python tools/guard.py --log "$OUT/gpt_nvfp4_2term.csv" -- python experiments/train_gpt.py "${common[@]}"     --fprop-terms 2 --out "$OUT/gpt_nvfp4_2term_1gpu.jsonl" > "$OUT/gpt_nvfp4_2term_1gpu.log" 2>&1 || st=1
   python tools/guard.py --log "$OUT/gpt_bf16.csv" -- python experiments/train_gpt.py --precision bf16 --steps "$steps" --seed 0 \
     --out "$OUT/gpt_bf16_1gpu.jsonl" > "$OUT/gpt_bf16_1gpu.log" 2>&1 || st=1
   if [ "$ngpu" -ge 2 ]; then
@@ -171,8 +183,12 @@ import json, statistics, sys
 recs = [json.loads(l) for l in open(sys.argv[1])]
 val = [r for r in recs if "val_loss" in r]
 tps = [r["tok_per_s"] for r in recs if r.get("tok_per_s")]
-print(f"{sys.argv[1].split('/')[-1]:28s} final val {val[-1]['val_loss']:.4f} at step {val[-1]['step']}, "
-      f"median tok/s {statistics.median(tps[len(tps)//2:]):,.0f}")
+name = sys.argv[1].split("/")[-1]
+if not val or not tps:
+    print(f"{name:28s} did not finish (see its .log)")
+else:
+    print(f"{name:28s} final val {val[-1]['val_loss']:.4f} at step {val[-1]['step']}, "
+          f"median tok/s {statistics.median(tps[len(tps)//2:]):,.0f}")
 PY
   done
   return $st

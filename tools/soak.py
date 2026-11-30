@@ -3,7 +3,8 @@ of a d=2048 model for a fixed wall-clock budget, checking continuously that
 
   * every loss, gradient and GEMM output is finite,
   * replaying a step with the same seed reproduces its gradients bit for bit (no races / stale state),
-    for blocks with BF16 SDPA and with 8-bit attention (nvfp4.attention), and for 8-bit attention alone
+    for blocks with BF16 SDPA, with 8-bit attention (nvfp4.attention) and with two-term forward
+    activations (ops.set_fprop_terms(2)), and for 8-bit attention alone
     at head dim 128 / 2048 tokens / GQA,
   * a block trained through a captured CUDA graph (fresh GPU-drawn seeds every replay, 8-bit attention)
     stays finite,
@@ -44,9 +45,13 @@ def make_block(d: int, fused: bool, seed: int, attn8: bool = False) -> torch.nn.
 def step(blk, x, seed):
     blk.zero_grad(set_to_none=True)
     torch.manual_seed(seed)
-    with torch.autocast("cuda", dtype=torch.bfloat16):
-        loss = blk(x).float().pow(2).mean()
-    loss.backward()
+    ops.set_fprop_terms(getattr(blk, "fprop_terms", 1))  # two-term forward activations for that block
+    try:
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            loss = blk(x).float().pow(2).mean()
+        loss.backward()
+    finally:
+        ops.set_fprop_terms(1)
     return loss.detach(), [p.grad.detach().clone() for p in blk.parameters()]
 
 
@@ -65,7 +70,8 @@ def main() -> int:
     torch.use_deterministic_algorithms(True)
 
     blocks = {"unfused": make_block(a.d, False, 0), "fused": make_block(a.d, True, 0),
-              "fused_attn8": make_block(a.d, True, 0, attn8=True)}
+              "fused_attn8": make_block(a.d, True, 0, attn8=True), "fused_2term": make_block(a.d, True, 0)}
+    blocks["fused_2term"].fprop_terms = 2
     # 8-bit attention alone at head dim 128, 2048 tokens, grouped-query (8 query / 2 key-value heads)
     aq = torch.randn(2, 8, 2048, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     akv = [torch.randn(2, 2, 2048, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True) for _ in range(2)]

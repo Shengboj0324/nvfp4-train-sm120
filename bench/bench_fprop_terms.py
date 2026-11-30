@@ -1,6 +1,7 @@
 """Cost of two-term forward activations (ops.set_fprop_terms(2)): the dual quantizer with row_terms=2, the forward
 GEMM at twice the depth against [W | W], and one NVFP4Linear forward + backward, each against the one-term path.
-GPT-124M shapes (8 x 1024 tokens). Writes bench/results/fprop_terms.json."""
+GPT-124M shapes (8 x 1024 tokens). Writes bench/results/fprop_terms.json (--out)."""
+import argparse
 import json
 import os
 
@@ -27,6 +28,9 @@ def timed(fn, reps=REPS):
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", default="bench/results/fprop_terms.json")
+    args = ap.parse_args()
     torch.manual_seed(0)
     out = {"device": torch.cuda.get_device_name(), "tokens": M, "quantize": [], "gemm": [], "linear": []}
     for C in (768, 3072):
@@ -61,8 +65,8 @@ def main():
         ops.set_fprop_terms(1)
         out["linear"].append({"K": K, "N": N, "us_1": t[1], "us_2": t[2], "ratio": t[2] / t[1]})
     print(json.dumps(out, indent=1))
-    os.makedirs("bench/results", exist_ok=True)
-    with open("bench/results/fprop_terms.json", "w") as f:
+    os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+    with open(args.out, "w") as f:
         json.dump(out, f, indent=1)
 
 

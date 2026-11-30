@@ -373,6 +373,36 @@ exited, at 76 °C; the machine had similar crashes before this project. Since th
 synchronize and free GPU memory before exiting and the kernels cannot spin indefinitely; keep the
 NVIDIA driver up to date.
 
+### 6.1 Validating on your own RTX 50 GPU (Docker)
+
+`tools/docker_session.sh` runs the full validation session (`tools/pod_session.sh`: build, tests, sanitizers,
+soak, benchmarks, GPT-124M training in BF16 / NVFP4 / NVFP4 with two-term activations) inside an NVIDIA CUDA
+container, so nothing is installed on the host. It needs Docker with GPU support: Docker Desktop with the WSL 2
+backend on Windows, or the NVIDIA Container Toolkit on Linux. Check that a container sees the GPU first:
+
+```powershell
+docker run --rm --gpus all nvidia/cuda:13.0.2-base-ubuntu24.04 nvidia-smi
+```
+
+Then, from PowerShell (results go to `%USERPROFILE%
+vfp4_results`):
+
+```powershell
+docker run --rm -it --gpus all --shm-size=8g -v "$env:USERPROFILE
+vfp4_results:/results" nvidia/cuda:13.0.2-devel-ubuntu24.04 bash -c "apt-get update -qq && apt-get install -y -qq git >/dev/null && git clone -q https://github.com/Shengboj0324/nvfp4-train-sm120 /workspace/nvfp4-train-sm120 && bash /workspace/nvfp4-train-sm120/tools/docker_session.sh"
+```
+
+- **Driver:** the CUDA 13.0 image needs a driver for CUDA 13.0 or later (`nvidia-smi` on the host shows
+  "CUDA Version: 13.0" or higher); with an older driver use `nvidia/cuda:12.8.1-devel-ubuntu24.04`.
+- **Time:** about 1–1.5 hours (on an RTX 5090 Laptop: setup 4 min, build 2, tests + sanitizers + soak 8,
+  benchmarks 6, the three 3000-step training runs about 35). Add `-e PHASES="env build tests"` after
+  `--gpus all` for only the first three (about 15 minutes), or `-e GPT_STEPS=1000` for shorter training runs.
+- **Memory:** the build runs one compiler job per 3 GB of free memory in the container (Docker Desktop gives
+  its VM half the host's memory by default).
+- **Results:** `nvfp4_results\session\` (the session log and one log / JSON per step) and
+  `nvfp4_results\session.tar.gz`; the TinyStories tokens stay in `nvfp4_results\data` for the next run.
+- **Safety:** every GPU job runs under `tools/guard.py` (§6), which stops it at 84 °C or 90% GPU memory.
+
 ## 7. Troubleshooting
 
 | Symptom | Cause / fix |

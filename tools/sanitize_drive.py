@@ -218,5 +218,32 @@ bk_, _ = ops.quantize_dual(torch.randn(256, 512, device=d), col=False)
 ops.gemm_grouped(ak_, bk_, "k", sg, out=torch.zeros(384, 256, device=d), out_dtype=torch.float32)
 ops.set_dynamic_tiles(False)
 ops.set_sm_margin(0)
+# two-term forward activations (row_terms=2): every producer, with and without the col output, ragged C
+# (48: second-term block offset odd), Four Over Six, and a Linear / fused MLP forward + backward
+from nvfp4.fused import layernorm_mlp  # noqa: E402
+from nvfp4.linear import NVFP4Linear  # noqa: E402
+for (R, C) in [(100, 48), (130, 256), (64, 80)]:
+    for dt in (torch.bfloat16, torch.float32):
+        xt = torch.randn(R, C, device=d, dtype=dt)
+        ops.quantize_dual(xt, col=False, row_terms=2)
+        ops.quantize_dual(xt, rht_seed=3, col_pad=128, row_terms=2)
+    xt = torch.randn(R, C, device=d, dtype=torch.bfloat16)
+    wt, bt = torch.ones(C, device=d), torch.zeros(C, device=d)
+    ops.layernorm_quantize_dual(xt, wt, bt, 1e-5, rht_seed=1, col_pad=128, row_terms=2)
+    ops.rmsnorm_quantize_dual(xt, wt, 1e-6, rht_seed=1, col_pad=128, row_terms=2)
+    ops.gelu_quantize_dual(xt, bias=bt, rht_seed=1, col_pad=128, row_terms=2)
+    ops.gelu_quantize_dual(xt, approximate="none", col=False, row_terms=2)
+    ops.swiglu_quantize_dual(xt, xt, rht_seed=1, col_pad=128, row_terms=2)
+    ops.set_four_six(True)
+    ops.quantize_dual(xt, col=False, row_terms=2)
+    ops.set_four_six(False)
+ops.set_fprop_terms(2)
+lin2 = NVFP4Linear(256, 384, cache_weight_quantization=True).to(d)
+xl = torch.randn(130, 256, device=d, requires_grad=True)
+for _ in range(2):  # second call hits the cached [W | W]
+    lin2(xl).float().square().mean().backward()
+ln2, f1, f2 = torch.nn.LayerNorm(256).to(d), NVFP4Linear(256, 512).to(d), NVFP4Linear(512, 256).to(d)
+layernorm_mlp(xl, ln2, f1, f2).float().square().mean().backward()
+ops.set_fprop_terms(1)
 torch.cuda.synchronize()
 print("DRIVE_OK")
