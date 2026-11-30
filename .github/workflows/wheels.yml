@@ -2,8 +2,8 @@ name: wheels
 
 # Prebuilt wheels: Linux x86_64 and Windows x64, CPython 3.10-3.13, CUDA 13.0, PyTorch 2.14 (the extension uses
 # PyTorch's C++ ABI, so a wheel requires the PyTorch minor release it was built against; the local version says
-# which: 0.20.0+cu130.torch2.14). A tag push v* attaches them to that tag's GitHub Release (created as a draft if
-# it does not exist yet); a manual run only uploads them as workflow artifacts.
+# which: 0.20.0+cu130.torch2.14). A tag push v* attaches them to that tag's GitHub Release, which must exist (a draft
+# is fine) before the tag is pushed; otherwise, and on a manual run, they are uploaded as workflow artifacts.
 #
 #   pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu130 --extra-index-url https://pypi.org/simple
 #   pip install nvfp4-train-sm120 --find-links https://github.com/Shengboj0324/nvfp4-train-sm120/releases/expanded_assets/v0.20.0
@@ -128,6 +128,9 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           ls -l dist
-          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-            || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --title "$TAG" --notes "Prebuilt wheels below."
+          # The release (draft or published) is created by its author before the tag is pushed; without one the
+          # wheels stay as this run's artifacts.
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::notice::no release for $TAG yet: the wheels are this run's artifacts"; exit 0
+          fi
           gh release upload "$TAG" dist/*.whl -R "$GITHUB_REPOSITORY" --clobber
