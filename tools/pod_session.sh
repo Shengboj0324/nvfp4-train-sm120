@@ -91,7 +91,13 @@ PY
 }
 
 do_build() {
-  cd "$REPO" && MAX_JOBS=${MAX_JOBS:-8} python tools/guard.py --log "$OUT/build.csv" -- \
+  # each nvcc job takes up to ~3 GB of host memory: size the parallelism to what is free (containers and
+  # small VMs have far less than the machine), or the guard stops the build when host memory runs out
+  local avail_gb jobs
+  avail_gb=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
+  jobs=$(( avail_gb / 3 )); [ "$jobs" -lt 1 ] && jobs=1; [ "$jobs" -gt 8 ] && jobs=8
+  echo "host memory available ${avail_gb} GB -> MAX_JOBS=${MAX_JOBS:-$jobs}"
+  cd "$REPO" && MAX_JOBS=${MAX_JOBS:-$jobs} python tools/guard.py --log "$OUT/build.csv" -- \
     python setup.py build_ext --inplace > "$OUT/build.log" 2>&1
   local rc=$?
   grep -E "error|registers|spill" "$OUT/build.log" | grep -v "0 bytes spill" | tail -20
@@ -177,8 +183,12 @@ import json, statistics, sys
 recs = [json.loads(l) for l in open(sys.argv[1])]
 val = [r for r in recs if "val_loss" in r]
 tps = [r["tok_per_s"] for r in recs if r.get("tok_per_s")]
-print(f"{sys.argv[1].split('/')[-1]:28s} final val {val[-1]['val_loss']:.4f} at step {val[-1]['step']}, "
-      f"median tok/s {statistics.median(tps[len(tps)//2:]):,.0f}")
+name = sys.argv[1].split("/")[-1]
+if not val or not tps:
+    print(f"{name:28s} did not finish (see its .log)")
+else:
+    print(f"{name:28s} final val {val[-1]['val_loss']:.4f} at step {val[-1]['step']}, "
+          f"median tok/s {statistics.median(tps[len(tps)//2:]):,.0f}")
 PY
   done
   return $st
