@@ -9,6 +9,11 @@ from setuptools import find_packages, setup
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VERSION = re.search(r'__version__ = "([^"]+)"', open(os.path.join(HERE, "nvfp4", "__init__.py")).read()).group(1)
+# Prebuilt wheels (.github/workflows/wheels.yml) carry the CUDA / PyTorch they were compiled against as a local
+# version (0.20.0+cu130.torch2.14) and require that PyTorch release: the extension uses its C++ ABI.
+if os.environ.get("NVFP4_LOCAL_VERSION"):
+    VERSION += "+" + os.environ["NVFP4_LOCAL_VERSION"]
+TORCH_REQ = os.environ.get("NVFP4_TORCH_REQ", "torch>=2.7")
 
 ext_modules, cmdclass = [], {}
 if os.environ.get("NVFP4_SKIP_CUDA") != "1":
@@ -46,7 +51,8 @@ setup(
     url="https://github.com/Shengboj0324/nvfp4-train-sm120",
     packages=find_packages(include=["nvfp4", "nvfp4.*"]),
     python_requires=">=3.10",
-    install_requires=["torch>=2.7"],  # the CUDA build needs the same torch it was compiled against
+    install_requires=[TORCH_REQ],  # the CUDA build needs the same torch it was compiled against
+    extras_require={"hf": ["transformers>=4.50", "safetensors>=0.4.3"], "export": ["safetensors>=0.4.3"]},
     ext_modules=ext_modules,
     cmdclass=cmdclass,
     classifiers=[

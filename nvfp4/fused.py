@@ -469,13 +469,40 @@ def _norm(kind, x, norm):
     return x if norm is None else norm(x)
 
 
+_UNFUSED = [False]
+
+
+class unfused:
+    """Context manager: the sub-blocks run as their unfused composition, calling each linear as a module (NVFP4 GEMMs,
+    module hooks fire). Used by nvfp4.export.calibrate to see every linear layer's input."""
+
+    def __enter__(self):
+        self.prev = _UNFUSED[0]
+        _UNFUSED[0] = True
+        return self
+
+    def __exit__(self, *exc):
+        _UNFUSED[0] = self.prev
+        return False
+
+
+def _plain() -> bool:
+    """Whether the sub-blocks compute their unfused composition (high precision, or the unfused() mode)."""
+    return ops.high_precision() or _UNFUSED[0]
+
+
+def _lin(lin, t):
+    """A linear layer of the unfused composition: nn.Linear in high precision, else the module itself."""
+    return torch.nn.Linear.forward(lin, t) if ops.high_precision() else lin(t)
+
+
 def _norm_linear(kind, x, norm, lin, chunks, return_residual):
     d, x2d = _flat(x)
     _check_linear(lin, d)
     if chunks < 1 or lin.out_features % (chunks * 16):
         raise ValueError(f"out_features ({lin.out_features}) must split into {chunks} chunks of multiples of 16")
-    if ops.high_precision():  # residual handle = x itself (NVFP4Linear adds it outside)
-        y = torch.nn.Linear.forward(lin, _norm(kind, x, norm))
+    if _plain():  # residual handle = x itself (NVFP4Linear adds it outside)
+        y = _lin(lin, _norm(kind, x, norm))
         ys = (y,) if chunks == 1 else y.split(lin.out_features // chunks, dim=-1)
         if chunks == 1:
             return (y, x) if return_residual else y
@@ -526,9 +553,9 @@ def _mlp_gelu(kind, x, norm, fc1, fc2, approximate, residual):
     _check_linear(fc2, fc1.out_features)
     if residual and fc2.out_features != d:
         raise ValueError(f"residual=True needs fc2.out_features == {d}")
-    if ops.high_precision():
-        h = torch.nn.functional.gelu(torch.nn.Linear.forward(fc1, _norm(kind, x, norm)), approximate=approximate)
-        y = torch.nn.Linear.forward(fc2, h)
+    if _plain():
+        h = torch.nn.functional.gelu(_lin(fc1, _norm(kind, x, norm)), approximate=approximate)
+        y = _lin(fc2, h)
         return x + y if residual else y
     kind, w, b, eps = _norm_args(kind, norm, d, x2d)
     dt = _out_dtype(x)
@@ -565,10 +592,10 @@ def _mlp_swiglu(kind, x, norm, gate, up, down, residual):
     _check_linear(down, gate.out_features)
     if residual and down.out_features != d:
         raise ValueError(f"residual=True needs down.out_features == {d}")
-    if ops.high_precision():
+    if _plain():
         n = _norm(kind, x, norm)
-        h = torch.nn.functional.silu(torch.nn.Linear.forward(gate, n)) * torch.nn.Linear.forward(up, n)
-        y = torch.nn.Linear.forward(down, h)
+        h = torch.nn.functional.silu(_lin(gate, n)) * _lin(up, n)
+        y = _lin(down, h)
         return x + y if residual else y
     kind, w, b, eps = _norm_args(kind, norm, d, x2d)
     dt = _out_dtype(x)
@@ -596,4 +623,4 @@ def swiglu_mlp(x: torch.Tensor, gate: NVFP4Linear, up: NVFP4Linear, down: NVFP4L
     return _mlp_swiglu("rms", x, None, gate, up, down, residual)
 
 
-__all__ = ["layernorm_linear", "layernorm_mlp", "rmsnorm_linear", "rmsnorm_swiglu_mlp", "gelu_mlp", "swiglu_mlp"]
+__all__ = ["unfused", "layernorm_linear", "layernorm_mlp", "rmsnorm_linear", "rmsnorm_swiglu_mlp", "gelu_mlp", "swiglu_mlp"]
