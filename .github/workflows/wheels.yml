@@ -5,7 +5,7 @@ name: wheels
 # which: 0.20.0+cu130.torch2.14). A tag push v* attaches them to that tag's GitHub Release (created as a draft if
 # it does not exist yet); a manual run only uploads them as workflow artifacts.
 #
-#   pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu130
+#   pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu130 --extra-index-url https://pypi.org/simple
 #   pip install nvfp4-train-sm120 --find-links https://github.com/Shengboj0324/nvfp4-train-sm120/releases/expanded_assets/v0.20.0
 
 on:
@@ -102,7 +102,9 @@ jobs:
           mkdir -p w && (cd w && python -m zipfile -e "../$whl" .)
           n=$(cuobjdump -sass w/nvfp4/_C*.pyd | grep -c "OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X" || true)
           echo "block-scaled FP4 MMA instructions in SASS: $n"; test "$n" -gt 0
-          python -m venv t && t/Scripts/python -m pip install -q torch==$TORCH_VERSION --index-url $TORCH_INDEX
+          python -m venv t && t/Scripts/python -m pip install -q -U pip
+          t/Scripts/python -m pip install -q torch==$TORCH_VERSION --index-url $TORCH_INDEX \
+            --extra-index-url https://pypi.org/simple
           t/Scripts/python -m pip install -q "$whl"
           cd / && "$GITHUB_WORKSPACE/t/Scripts/python" -c "import torch, nvfp4; from nvfp4 import ops; assert ops._C is not None, 'extension not loaded'; print('nvfp4', nvfp4.__version__, 'extension OK')"
       - uses: actions/upload-artifact@v4
