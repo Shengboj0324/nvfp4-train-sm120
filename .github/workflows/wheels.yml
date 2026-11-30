@@ -1,0 +1,131 @@
+name: wheels
+
+# Prebuilt wheels: Linux x86_64 and Windows x64, CPython 3.10-3.13, CUDA 13.0, PyTorch 2.14 (the extension uses
+# PyTorch's C++ ABI, so a wheel requires the PyTorch minor release it was built against; the local version says
+# which: 0.20.0+cu130.torch2.14). A tag push v* attaches them to that tag's GitHub Release (created as a draft if
+# it does not exist yet); a manual run only uploads them as workflow artifacts.
+#
+#   pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu130
+#   pip install nvfp4-train-sm120 --find-links https://github.com/Shengboj0324/nvfp4-train-sm120/releases/expanded_assets/v0.20.0
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  TORCH_VERSION: "2.14.1"
+  TORCH_INDEX: https://download.pytorch.org/whl/cu130
+  NVFP4_LOCAL_VERSION: cu130.torch2.14
+  NVFP4_TORCH_REQ: "torch>=2.14,<2.15"
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:13.0.2-devel-ubuntu22.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Python ${{ matrix.python }} and PyTorch
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates ninja-build git >/dev/null
+          curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+          uv venv --seed -p ${{ matrix.python }} /opt/venv
+          uv pip install -p /opt/venv/bin/python -q setuptools wheel ninja numpy
+          uv pip install -p /opt/venv/bin/python -q torch==$TORCH_VERSION --index-url $TORCH_INDEX
+      - name: Build the wheel (sm_120a)
+        run: |
+          MAX_JOBS=4 /opt/venv/bin/python -m pip wheel . --no-build-isolation --no-deps -w dist 2>&1 \
+            | grep -E "error|Successfully|Created wheel" || true
+          ls -l dist/*.whl
+      - name: Check the wheel
+        run: |
+          whl=$(ls dist/*.whl)
+          case "$whl" in *"+cu130.torch2.14"*) ;; *) echo "unexpected wheel name $whl"; exit 1 ;; esac
+          mkdir -p /tmp/w && cd /tmp/w && /opt/venv/bin/python -m zipfile -e "$OLDPWD/$whl" .
+          n=$(cuobjdump -sass nvfp4/_C*.so | grep -c "OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X" || true)
+          echo "block-scaled FP4 MMA instructions in SASS: $n"; test "$n" -gt 0
+          grep -E "^Requires-Dist: torch.*2\.15" nvfp4_train_sm120-*.dist-info/METADATA
+          cd / && uv venv -q -p ${{ matrix.python }} /tmp/t
+          uv pip install -p /tmp/t/bin/python -q torch==$TORCH_VERSION --index-url $TORCH_INDEX
+          uv pip install -p /tmp/t/bin/python -q "$GITHUB_WORKSPACE/$whl"
+          /tmp/t/bin/python -c "import torch, nvfp4; from nvfp4 import ops; assert ops._C is not None, 'extension not loaded'; print('nvfp4', nvfp4.__version__, 'extension OK')"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-linux-py${{ matrix.python }}
+          path: dist/*.whl
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: "13.0.2"
+          method: network
+      - name: PyTorch
+        run: |
+          python -m pip install -q -U pip setuptools wheel ninja numpy
+          python -m pip install -q torch==${{ env.TORCH_VERSION }} --index-url ${{ env.TORCH_INDEX }}
+      - name: Build the wheel (MSVC + nvcc, sm_120a)
+        shell: cmd
+        env:
+          MAX_JOBS: "3"
+          DISTUTILS_USE_SDK: "1"
+        run: |
+          for /f "usebackq delims=" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%I"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+          if not defined CUDA_HOME set "CUDA_HOME=%CUDA_PATH%"
+          python -m pip wheel . --no-build-isolation --no-deps -w dist || exit /b 1
+          dir dist
+      - name: Check the wheel
+        shell: bash
+        run: |
+          whl=$(ls dist/*.whl)
+          case "$whl" in *"+cu130.torch2.14"*) ;; *) echo "unexpected wheel name $whl"; exit 1 ;; esac
+          mkdir -p w && (cd w && python -m zipfile -e "../$whl" .)
+          n=$(cuobjdump -sass w/nvfp4/_C*.pyd | grep -c "OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X" || true)
+          echo "block-scaled FP4 MMA instructions in SASS: $n"; test "$n" -gt 0
+          python -m venv t && t/Scripts/python -m pip install -q torch==$TORCH_VERSION --index-url $TORCH_INDEX
+          t/Scripts/python -m pip install -q "$whl"
+          cd / && "$GITHUB_WORKSPACE/t/Scripts/python" -c "import torch, nvfp4; from nvfp4 import ops; assert ops._C is not None, 'extension not loaded'; print('nvfp4', nvfp4.__version__, 'extension OK')"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-windows-py${{ matrix.python }}
+          path: dist/*.whl
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - name: Attach the wheels to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -l dist
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --title "$TAG" --notes "Prebuilt wheels below."
+          gh release upload "$TAG" dist/*.whl -R "$GITHUB_REPOSITORY" --clobber

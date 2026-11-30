@@ -85,7 +85,7 @@ def _fake(t, fmt, weight):
 class _FwdLinearFn(G._GapLinearFn):
     @staticmethod
     def forward(ctx, x2d, weight, backend_name, wgrad_rht, need_dgrad, need_wgrad, fuse_wgrad, wcache, bias=None,
-                residual=None, out_dtype=torch.bfloat16):
+                residual=None, out_dtype=torch.bfloat16, *_recipe):  # _recipe: v0.20 terms / blocks / switches (unused)
         y = G._GapLinearFn.forward(ctx, x2d, weight, backend_name, wgrad_rht, need_dgrad, need_wgrad, fuse_wgrad,
                                    wcache, bias, residual, out_dtype)
         if G._EVAL_BF16[0] or (ONLY_SHAPES and tuple(weight.shape) not in ONLY_SHAPES):

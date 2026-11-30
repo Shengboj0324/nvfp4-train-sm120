@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.20.0 — Deployment: per-model recipes, Hugging Face models, 4-bit export for vLLM, prebuilt wheels (2026-11-30)
+
+- **Recipes per layer and per model** (`nvfp4.Recipe`, `set_recipe`, `recipe_of`; `NVFP4Linear(recipe=)`,
+  `convert_linears(recipe=)`): the five numerics switches as one immutable value with presets
+  (`Recipe.nvidia()`, `Recipe.two_term()`), JSON round trip (`to_dict` / `from_dict`, unknown fields rejected) and
+  scoped process-wide activation (`with recipe:` / `recipe.activate()`). A layer's recipe applies in forward and
+  backward, bit-identical to the same switches set process-wide, and leaves the process-wide setting untouched.
+  Fprop terms and weight blocks are passed per call (layers can differ inside one `torch.compile`'d graph); the
+  kernel-level switches are set around a layer's forward / backward in eager mode and must match the process-wide
+  ones under `torch.compile` (clear error otherwise). Layers without a recipe behave exactly as before.
+- **Hugging Face transformers** (`nvfp4.hf.prepare` / `unprepare`): converts a Llama / Qwen2 / Mistral-style model
+  in place with NVIDIA's BF16 layers (LM head, embeddings, last two decoder layers), fused SwiGLU MLPs and the
+  recipe recorded in `model.config`; parameter names unchanged, so `save_pretrained`, optimizers and FSDP work as
+  before. `examples/hf_finetune.py` fine-tunes and exports. Qwen2.5-0.5B on TinyStories (RESULTS.md §10):
+  NVFP4 two-term
+  +1.7% val loss vs BF16 at 1.21× its tokens/s (one-term recipe +3.4%, 1.26×) after 300 steps.
+- **4-bit export** (`nvfp4.export`, `nvfp4.hf.export_vllm`): NVIDIA ModelOpt's NVFP4 checkpoint format, which vLLM
+  (`modelopt_fp4`), TensorRT-LLM and SGLang serve with W4A4 kernels. Weights are the training forward's own
+  quantization byte for byte (fused q / k / v and gate / up groups re-quantized with one shared tensor scale, as
+  servers require); activation scales from `calibrate` (bf16 amax; fused sub-blocks run unfused while calibrating,
+  `nvfp4.fused.unfused`). Checked in vLLM 0.31 on the RTX 5090 Laptop GPU: per layer vLLM computes with exactly the
+  exported weights and the same activation block scales (elements differ only at rounding ties, as vLLM's own kernel
+  and reference do); `served_linear` reproduces a server's arithmetic; `tools/vllm_eval.py` scores a checkpoint's
+  validation loss in vLLM. The exported Qwen2.5-0.5B fine-tunes score 0.012–0.014 above their own one-term NVFP4
+  forward in vLLM; in BF16 vLLM reproduces PyTorch's loss to 3–4 decimals. Tied parameters are written once.
+- **Prebuilt wheels** (`.github/workflows/wheels.yml`): Linux x86_64 and Windows x64, CPython 3.10–3.13, CUDA 13.0,
+  PyTorch 2.14 (`0.20.0+cu130.torch2.14`, requires `torch>=2.14,<2.15`), each checked for the block-scaled MMA in
+  its SASS and imported in a fresh environment, attached to the release. `setup.py`: `NVFP4_LOCAL_VERSION`,
+  `NVFP4_TORCH_REQ`, extras `hf` / `export`.
+- CPU CI runs the Hugging Face and recipe tests (emulated backend). `tests/test_recipe.py`,
+  `tests/test_hf_export.py`.
+
 ## 0.19.0 — Two-term forward activations, an 8-bit attention backward on FP16 MMAs (2026-11-27)
 
 - **Where the GPT-124M gap comes from** (`experiments/gap_ablate.py`, `gap_fwd.py`, `run_gap*.sh`; RESULTS.md

@@ -1,0 +1,28 @@
+{
+  "producer": {
+    "name": "nvfp4-train-sm120",
+    "version": "0.19.0"
+  },
+  "quantization": {
+    "quant_algo": "NVFP4",
+    "group_size": 16,
+    "kv_cache_quant_algo": null,
+    "exclude_modules": [
+      "lm_head",
+      "model.layers.22.mlp.down_proj",
+      "model.layers.22.mlp.gate_proj",
+      "model.layers.22.mlp.up_proj",
+      "model.layers.22.self_attn.k_proj",
+      "model.layers.22.self_attn.o_proj",
+      "model.layers.22.self_attn.q_proj",
+      "model.layers.22.self_attn.v_proj",
+      "model.layers.23.mlp.down_proj",
+      "model.layers.23.mlp.gate_proj",
+      "model.layers.23.mlp.up_proj",
+      "model.layers.23.self_attn.k_proj",
+      "model.layers.23.self_attn.o_proj",
+      "model.layers.23.self_attn.q_proj",
+      "model.layers.23.self_attn.v_proj"
+    ]
+  }
+}

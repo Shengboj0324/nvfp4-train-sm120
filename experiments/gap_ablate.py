@@ -59,7 +59,7 @@ class _GapLinearFn(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x2d, weight, backend_name, wgrad_rht, need_dgrad, need_wgrad, fuse_wgrad, wcache, bias=None,
-                residual=None, out_dtype=torch.bfloat16):
+                residual=None, out_dtype=torch.bfloat16, *_recipe):  # _recipe: v0.20 terms / blocks / switches (unused)
         if _EVAL_BF16[0]:
             y = x2d @ weight.to(torch.bfloat16).t()
             if bias is not None or residual is not None or out_dtype != torch.bfloat16:
@@ -100,7 +100,7 @@ class _GapLinearFn(torch.autograd.Function):
         seeds, x2d, weight, *st = ctx.saved_tensors
         need_dgrad, need_wgrad, q_dgrad, q_wgrad, use_rht, has_bias, w_dtype = ctx.flags
         nin = ctx.needs_input_grad
-        grads = [None] * 11
+        grads = [None] * 14  # _NVFP4LinearFn's inputs
         if nin[9]:
             grads[9] = dy
         dy = dy.contiguous()

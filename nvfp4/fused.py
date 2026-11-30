@@ -38,6 +38,7 @@ from __future__ import annotations
 import torch
 
 from nvfp4 import ops
+from nvfp4.recipe import enter_switches, exit_switches, terms_and_blocks
 from nvfp4.linear import (ALIGN, NVFP4Linear, _weight_grad, dgrad_weight_operand, draw_seeds, unflatten_output,
                           weight_cache)
 
@@ -111,18 +112,35 @@ def _cast(t, like):
     return None if t is None or like is None else t.to(like.dtype)
 
 
+def _scoped(fn, switches, *args):
+    """fn(*args) with a fused sub-block's recipe switches set (see nvfp4.recipe.enter_switches)."""
+    prev = enter_switches(switches)
+    try:
+        return fn(*args)
+    finally:
+        exit_switches(prev)
+
+
 class _NormLinearFn(torch.autograd.Function):
     """lin(norm(x)) as `chunks` views (+ x itself as a residual handle). cfg: (kind, eps, wgrad_rht, need_dn,
-    need_w, need_b, fuse_wgrad, chunks, out_dtype, return_residual)."""
+    need_w, need_b, fuse_wgrad, chunks, out_dtype, return_residual, terms, blocks, switches)."""
 
     @staticmethod
     def forward(ctx, x2d, norm_w, norm_b, weight, bias, wcache, cfg):
-        kind, eps, rht_on, need_dn, need_w, need_b, fuse, chunks, dt, ret_res = cfg
+        return _scoped(_NormLinearFn._forward, cfg[-1], ctx, x2d, norm_w, norm_b, weight, bias, wcache, cfg)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        return _scoped(_NormLinearFn._backward, ctx.cfg[-1], ctx, *grads)
+
+    @staticmethod
+    def _forward(ctx, x2d, norm_w, norm_b, weight, bias, wcache, cfg):
+        kind, eps, rht_on, need_dn, need_w, need_b, fuse, chunks, dt, ret_res, T, blocks, _ = cfg
         seeds = draw_seeds(3, x2d.device) if need_dn or need_w or need_b else None  # [dY row SR, dY^T SR, RHT]
         use_rht = need_w and rht_on
-        T = ops.fprop_terms()
         mean, rstd, xq, xtq = _norm_quantize(kind, x2d, norm_w, norm_b, eps, need_w, seeds[2] if use_rht else None, T)
-        wq, wtq = dgrad_weight_operand("cuda", weight, need_dn, wcache, seeds[0] if need_dn else None, terms=T)
+        wq, wtq = dgrad_weight_operand("cuda", weight, need_dn, wcache, seeds[0] if need_dn else None, terms=T,
+                                       blocks=blocks)
         y = _out_gemm(xq, wq, dt, bias, None)
         ctx.save_for_backward(x2d if kind != "none" else None, norm_w, mean, rstd, seeds,
                               *(xtq.as_storage() if need_w else ()), *(wtq.as_storage() if need_dn else ()))
@@ -132,8 +150,8 @@ class _NormLinearFn(torch.autograd.Function):
         return (*outs, x2d) if ret_res else tuple(outs)
 
     @staticmethod
-    def backward(ctx, *grads):
-        kind, eps, rht_on, need_dn, need_w, need_b, fuse, chunks, dt, ret_res = ctx.cfg
+    def _backward(ctx, *grads):
+        kind, eps, rht_on, need_dn, need_w, need_b, fuse, chunks, dt, ret_res = ctx.cfg[:10]
         x2d, norm_w, mean, rstd, seeds, *rest = ctx.saved_tensors
         xtq = ops.NVFP4Tensor(*rest[:3]) if need_w else None
         wtq = ops.NVFP4Tensor(*rest[-3:]) if need_dn else None
@@ -162,22 +180,32 @@ class _NormLinearFn(torch.autograd.Function):
 
 class _GeluMLPFn(torch.autograd.Function):
     """[x +] fc2(gelu(fc1(norm(x)) + b1) + b2). cfg: (kind, eps, wgrad_rht, approximate, need_dn, need_w1,
-    need_b1, need_w2, need_b2, fuse_wgrad, out_dtype, residual)."""
+    need_b1, need_w2, need_b2, fuse_wgrad, out_dtype, residual, terms, blocks, switches)."""
 
     @staticmethod
     def forward(ctx, x2d, norm_w, norm_b, w1, b1, w2, b2, wc1, wc2, cfg):
-        kind, eps, rht_on, approximate, need_dn, need_w1, need_b1, need_w2, need_b2, fuse, dt, residual = cfg
+        return _scoped(_GeluMLPFn._forward, cfg[-1], ctx, x2d, norm_w, norm_b, w1, b1, w2, b2, wc1, wc2, cfg)
+
+    @staticmethod
+    def backward(ctx, dout):
+        return _scoped(_GeluMLPFn._backward, ctx.cfg[-1], ctx, dout)
+
+    @staticmethod
+    def _forward(ctx, x2d, norm_w, norm_b, w1, b1, w2, b2, wc1, wc2, cfg):
+        (kind, eps, rht_on, approximate, need_dn, need_w1, need_b1, need_w2, need_b2, fuse, dt, residual, T, blocks,
+         _) = cfg
         # [dH row SR, dH^T SR, RHT of fc1's wgrad, dOut row SR, dOut^T SR, RHT of fc2's wgrad]
         need_dh = need_dn or need_w1 or need_b1  # the gradient has to flow back through fc2 and the GELU
         seeds = draw_seeds(6, x2d.device) if need_dh or need_w2 or need_b2 else None
         rht1, rht2 = need_w1 and rht_on, need_w2 and rht_on
-        T = ops.fprop_terms()
         mean, rstd, xq, xtq = _norm_quantize(kind, x2d, norm_w, norm_b, eps, need_w1, seeds[2] if rht1 else None, T)
-        w1q, w1tq = dgrad_weight_operand("cuda", w1, need_dn, wc1, seeds[0] if need_dn else None, terms=T)
+        w1q, w1tq = dgrad_weight_operand("cuda", w1, need_dn, wc1, seeds[0] if need_dn else None, terms=T,
+                                         blocks=blocks)
         h = ops.gemm(xq, w1q, BF16)                                       # fc1 output (GELU input, without bias)
         gq, gtq = ops.gelu_quantize_dual(h, bias=b1, approximate=approximate, col=need_w2,
                                          rht_seed=seeds[5] if rht2 else None, col_pad=ALIGN, row_terms=T)
-        w2q, w2tq = dgrad_weight_operand("cuda", w2, need_dh, wc2, seeds[3] if need_dh else None, terms=T)
+        w2q, w2tq = dgrad_weight_operand("cuda", w2, need_dh, wc2, seeds[3] if need_dh else None, terms=T,
+                                         blocks=blocks)
         out = _out_gemm(gq, w2q, dt, b2, x2d if residual else None)
         saved = [x2d if kind != "none" else None, norm_w, mean, rstd, h, seeds, b1]
         for flag, q in ((need_w1, xtq), (need_dn, w1tq), (need_w2, gtq), (need_dh, w2tq)):
@@ -191,8 +219,8 @@ class _GeluMLPFn(torch.autograd.Function):
         return out
 
     @staticmethod
-    def backward(ctx, dout):
-        kind, eps, rht_on, approximate, need_dn, need_w1, need_b1, need_w2, need_b2, fuse, dt, residual = ctx.cfg
+    def _backward(ctx, dout):
+        kind, eps, rht_on, approximate, need_dn, need_w1, need_b1, need_w2, need_b2, fuse, dt, residual = ctx.cfg[:12]
         x2d, norm_w, mean, rstd, h, seeds, b1, *rest = ctx.saved_tensors
         need_dh = need_dn or need_w1 or need_b1
         qs = {}
@@ -240,26 +268,39 @@ class _GeluMLPFn(torch.autograd.Function):
 
 class _SwiGLUMLPFn(torch.autograd.Function):
     """[x +] down(silu(gate(n) + bg) * (up(n) + bu)) + bd, n = norm(x). cfg: (kind, eps, wgrad_rht, need_dn,
-    need_wg, need_wu, need_wd, need_bg, need_bu, need_bd, fuse_wgrad, out_dtype, residual)."""
+    need_wg, need_wu, need_wd, need_bg, need_bu, need_bd, fuse_wgrad, out_dtype, residual, terms, blocks,
+    switches)."""
 
     @staticmethod
     def forward(ctx, x2d, norm_w, norm_b, wg, bg, wu, bu, wd, bd, wcg, wcu, wcd, cfg):
-        kind, eps, rht_on, need_dn, need_wg, need_wu, need_wd, need_bg, need_bu, need_bd, fuse, dt, residual = cfg
+        return _scoped(_SwiGLUMLPFn._forward, cfg[-1], ctx, x2d, norm_w, norm_b, wg, bg, wu, bu, wd, bd, wcg, wcu,
+                       wcd, cfg)
+
+    @staticmethod
+    def backward(ctx, dout):
+        return _scoped(_SwiGLUMLPFn._backward, ctx.cfg[-1], ctx, dout)
+
+    @staticmethod
+    def _forward(ctx, x2d, norm_w, norm_b, wg, bg, wu, bu, wd, bd, wcg, wcu, wcd, cfg):
+        (kind, eps, rht_on, need_dn, need_wg, need_wu, need_wd, need_bg, need_bu, need_bd, fuse, dt, residual, T,
+         blocks, _) = cfg
         # [dG row SR, dG^T SR, RHT of x^T (gate and up wgrad), dOut row SR, dOut^T SR, RHT of the down
         #  projection's wgrad, dU row SR, dU^T SR]
         need_xt = need_wg or need_wu
         need_da = need_dn or need_xt or need_bg or need_bu  # the gradient flows back through down and SwiGLU
         seeds = draw_seeds(8, x2d.device) if need_da or need_wd or need_bd else None
         rht_x, rht_a = need_xt and rht_on, need_wd and rht_on
-        T = ops.fprop_terms()
         mean, rstd, xq, xtq = _norm_quantize(kind, x2d, norm_w, norm_b, eps, need_xt, seeds[2] if rht_x else None, T)
-        wgq, wgtq = dgrad_weight_operand("cuda", wg, need_dn, wcg, seeds[0] if need_dn else None, terms=T)
-        wuq, wutq = dgrad_weight_operand("cuda", wu, need_dn, wcu, seeds[6] if need_dn else None, terms=T)
+        wgq, wgtq = dgrad_weight_operand("cuda", wg, need_dn, wcg, seeds[0] if need_dn else None, terms=T,
+                                         blocks=blocks)
+        wuq, wutq = dgrad_weight_operand("cuda", wu, need_dn, wcu, seeds[6] if need_dn else None, terms=T,
+                                         blocks=blocks)
         g = ops.gemm(xq, wgq, BF16)                                    # gate projection (without bias)
         u = ops.gemm(xq, wuq, BF16)                                    # up projection (without bias)
         aq, atq = ops.swiglu_quantize_dual(g, u, bias_g=bg, bias_u=bu, col=need_wd,
                                            rht_seed=seeds[5] if rht_a else None, col_pad=ALIGN, row_terms=T)
-        wdq, wdtq = dgrad_weight_operand("cuda", wd, need_da, wcd, seeds[3] if need_da else None, terms=T)
+        wdq, wdtq = dgrad_weight_operand("cuda", wd, need_da, wcd, seeds[3] if need_da else None, terms=T,
+                                         blocks=blocks)
         out = _out_gemm(aq, wdq, dt, bd, x2d if residual else None)
         saved = [x2d if kind != "none" else None, norm_w, mean, rstd, g, u, seeds, bg, bu]
         for flag, q in ((need_xt, xtq), (need_dn, wgtq), (need_dn, wutq), (need_wd, atq), (need_da, wdtq)):
@@ -273,8 +314,9 @@ class _SwiGLUMLPFn(torch.autograd.Function):
         return out
 
     @staticmethod
-    def backward(ctx, dout):
-        kind, eps, rht_on, need_dn, need_wg, need_wu, need_wd, need_bg, need_bu, need_bd, fuse, dt, residual = ctx.cfg
+    def _backward(ctx, dout):
+        (kind, eps, rht_on, need_dn, need_wg, need_wu, need_wd, need_bg, need_bu, need_bd, fuse, dt,
+         residual) = ctx.cfg[:13]
         x2d, norm_w, mean, rstd, g, u, seeds, bg, bu, *rest = ctx.saved_tensors
         need_xt = need_wg or need_wu
         need_da = need_dn or need_xt or need_bg or need_bu
@@ -379,6 +421,15 @@ def _check_linear(lin, d_in: int):
         raise ValueError(f"expected in_features={d_in}, got {lin.in_features}")
 
 
+def _recipe_cfg(*lins):
+    """(terms, blocks, switches) of the linears of one fused sub-block, which must share a recipe."""
+    r = lins[0].recipe
+    if any(lin.recipe != r for lin in lins[1:]):
+        raise ValueError("the linears of a fused sub-block must have the same recipe")
+    terms, blocks = terms_and_blocks(r)
+    return terms, blocks, None if r is None else r.switches
+
+
 def _out_dtype(x):
     return torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else x.dtype
 
@@ -418,13 +469,40 @@ def _norm(kind, x, norm):
     return x if norm is None else norm(x)
 
 
+_UNFUSED = [False]
+
+
+class unfused:
+    """Context manager: the sub-blocks run as their unfused composition, calling each linear as a module (NVFP4 GEMMs,
+    module hooks fire). Used by nvfp4.export.calibrate to see every linear layer's input."""
+
+    def __enter__(self):
+        self.prev = _UNFUSED[0]
+        _UNFUSED[0] = True
+        return self
+
+    def __exit__(self, *exc):
+        _UNFUSED[0] = self.prev
+        return False
+
+
+def _plain() -> bool:
+    """Whether the sub-blocks compute their unfused composition (high precision, or the unfused() mode)."""
+    return ops.high_precision() or _UNFUSED[0]
+
+
+def _lin(lin, t):
+    """A linear layer of the unfused composition: nn.Linear in high precision, else the module itself."""
+    return torch.nn.Linear.forward(lin, t) if ops.high_precision() else lin(t)
+
+
 def _norm_linear(kind, x, norm, lin, chunks, return_residual):
     d, x2d = _flat(x)
     _check_linear(lin, d)
     if chunks < 1 or lin.out_features % (chunks * 16):
         raise ValueError(f"out_features ({lin.out_features}) must split into {chunks} chunks of multiples of 16")
-    if ops.high_precision():  # residual handle = x itself (NVFP4Linear adds it outside)
-        y = torch.nn.Linear.forward(lin, _norm(kind, x, norm))
+    if _plain():  # residual handle = x itself (NVFP4Linear adds it outside)
+        y = _lin(lin, _norm(kind, x, norm))
         ys = (y,) if chunks == 1 else y.split(lin.out_features // chunks, dim=-1)
         if chunks == 1:
             return (y, x) if return_residual else y
@@ -434,7 +512,7 @@ def _norm_linear(kind, x, norm, lin, chunks, return_residual):
     bias = lin.bias if _epilogue(x2d, dt, False) else None  # else (fp16 output) added below
     need_dn = _req(x2d) or _req(w) or _req(b)
     cfg = (kind, eps, lin.wgrad_rht, need_dn, _req(lin.weight), _req(bias), _fuse(lin), chunks, dt,
-           return_residual)
+           return_residual, *_recipe_cfg(lin))
     outs = _NormLinearFn.apply(x2d, w, b, lin.weight, bias, weight_cache(lin), cfg)
     ys, res = outs[:chunks], (outs[chunks].view(x.shape) if return_residual else None)
     lead, n = x.shape[:-1], lin.out_features // chunks
@@ -475,9 +553,9 @@ def _mlp_gelu(kind, x, norm, fc1, fc2, approximate, residual):
     _check_linear(fc2, fc1.out_features)
     if residual and fc2.out_features != d:
         raise ValueError(f"residual=True needs fc2.out_features == {d}")
-    if ops.high_precision():
-        h = torch.nn.functional.gelu(torch.nn.Linear.forward(fc1, _norm(kind, x, norm)), approximate=approximate)
-        y = torch.nn.Linear.forward(fc2, h)
+    if _plain():
+        h = torch.nn.functional.gelu(_lin(fc1, _norm(kind, x, norm)), approximate=approximate)
+        y = _lin(fc2, h)
         return x + y if residual else y
     kind, w, b, eps = _norm_args(kind, norm, d, x2d)
     dt = _out_dtype(x)
@@ -485,7 +563,7 @@ def _mlp_gelu(kind, x, norm, fc1, fc2, approximate, residual):
     b2 = fc2.bias if epi else None
     need_dn = _req(x2d) or _req(w) or _req(b)
     cfg = (kind, eps, fc1.wgrad_rht, approximate, need_dn, _req(fc1.weight), _req(fc1.bias), _req(fc2.weight),
-           _req(b2), _fuse(fc1), dt, residual and epi)
+           _req(b2), _fuse(fc1), dt, residual and epi, *_recipe_cfg(fc1, fc2))
     out = _GeluMLPFn.apply(x2d, w, b, fc1.weight, fc1.bias, fc2.weight, b2, weight_cache(fc1), weight_cache(fc2),
                            cfg)
     return _finish(out, x, fc2, b2 is not None or fc2.bias is None, None if epi or not residual else x)
@@ -514,10 +592,10 @@ def _mlp_swiglu(kind, x, norm, gate, up, down, residual):
     _check_linear(down, gate.out_features)
     if residual and down.out_features != d:
         raise ValueError(f"residual=True needs down.out_features == {d}")
-    if ops.high_precision():
+    if _plain():
         n = _norm(kind, x, norm)
-        h = torch.nn.functional.silu(torch.nn.Linear.forward(gate, n)) * torch.nn.Linear.forward(up, n)
-        y = torch.nn.Linear.forward(down, h)
+        h = torch.nn.functional.silu(_lin(gate, n)) * _lin(up, n)
+        y = _lin(down, h)
         return x + y if residual else y
     kind, w, b, eps = _norm_args(kind, norm, d, x2d)
     dt = _out_dtype(x)
@@ -525,7 +603,7 @@ def _mlp_swiglu(kind, x, norm, gate, up, down, residual):
     bd = down.bias if epi else None
     need_dn = _req(x2d) or _req(w) or _req(b)
     cfg = (kind, eps, gate.wgrad_rht, need_dn, _req(gate.weight), _req(up.weight), _req(down.weight),
-           _req(gate.bias), _req(up.bias), _req(bd), _fuse(gate), dt, residual and epi)
+           _req(gate.bias), _req(up.bias), _req(bd), _fuse(gate), dt, residual and epi, *_recipe_cfg(gate, up, down))
     out = _SwiGLUMLPFn.apply(x2d, w, b, gate.weight, gate.bias, up.weight, up.bias, down.weight, bd,
                              weight_cache(gate), weight_cache(up), weight_cache(down), cfg)
     return _finish(out, x, down, bd is not None or down.bias is None, None if epi or not residual else x)
@@ -545,4 +623,4 @@ def swiglu_mlp(x: torch.Tensor, gate: NVFP4Linear, up: NVFP4Linear, down: NVFP4L
     return _mlp_swiglu("rms", x, None, gate, up, down, residual)
 
 
-__all__ = ["layernorm_linear", "layernorm_mlp", "rmsnorm_linear", "rmsnorm_swiglu_mlp", "gelu_mlp", "swiglu_mlp"]
+__all__ = ["unfused", "layernorm_linear", "layernorm_mlp", "rmsnorm_linear", "rmsnorm_swiglu_mlp", "gelu_mlp", "swiglu_mlp"]
