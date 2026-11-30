@@ -25,6 +25,7 @@ from torch.optim.optimizer import register_optimizer_step_post_hook
 
 from nvfp4 import ops
 from nvfp4 import reference as ref
+from nvfp4.recipe import Recipe, enter_switches, exit_switches, terms_and_blocks
 
 ALIGN = 128  # kernel requires the contraction dim to be a multiple of 128
 
@@ -123,13 +124,14 @@ def _count_optimizer_step(optimizer, args, kwargs):
 register_optimizer_step_post_hook(_count_optimizer_step)
 
 
-def _quantize_weight(be, w: torch.Tensor, need_t: bool):
+def _quantize_weight(be, w: torch.Tensor, need_t: bool, blocks: str | None = None):
     """(W, W^T or None) in NVFP4: 16x16 blocks (one quantization, exact transpose), or with
     ops.weight_blocks("1d") 1x16 blocks along K for fprop and, for dgrad, the dequantized fprop weight
     re-quantized along N (Quartet II / Mosaic: both GEMMs see the fprop weight up to a second rounding).
-    A stacked [E, N, K] weight (mixture of experts) is quantized as one [E N, K] matrix."""
+    A stacked [E, N, K] weight (mixture of experts) is quantized as one [E N, K] matrix. ``blocks``: "2d" / "1d"
+    (None: the process-wide ops.weight_blocks())."""
     w = w.reshape(-1, w.shape[-1])
-    if ops.weight_blocks() == "2d":
+    if (blocks or ops.weight_blocks()) == "2d":
         return be.dual(w, col=need_t, block_2d=True)
     wq, _ = be.dual(w, col=False)
     if not need_t:
@@ -138,37 +140,39 @@ def _quantize_weight(be, w: torch.Tensor, need_t: bool):
     return wq, wtq
 
 
-def quantized_weight(weight: torch.Tensor, need_t: bool, backend_name: str, cache: WeightQuantCache | None):
+def quantized_weight(weight: torch.Tensor, need_t: bool, backend_name: str, cache: WeightQuantCache | None,
+                     blocks: str | None = None):
     """(W, W^T or None) in NVFP4 (16x16 blocks unless ops.weight_blocks() == "1d"), from ``cache`` when it is
     still valid."""
     be = _BACKENDS[backend_name]
+    blocks = blocks or ops.weight_blocks()
     if cache is not None and not cache.bypass and torch.cuda.is_current_stream_capturing():
         cache.clear()
         cache.bypass = True
     if cache is None or cache.bypass or backend_name != "cuda" or not weight.is_leaf:
-        return _quantize_weight(be, weight.detach(), need_t)
+        return _quantize_weight(be, weight.detach(), need_t, blocks)
     key = (_optimizer_steps[0], weight.data_ptr(), weight._version, weight.dtype, tuple(weight.shape),
-           weight.device, ops.four_six(), ops.weight_blocks())
+           weight.device, ops.four_six(), blocks)
     if cache.key == key and (cache.wtq is not None or not need_t):
         cache.hits += 1
         return cache.wq, (cache.wtq if need_t else None)
-    wq, wtq = _quantize_weight(be, weight.detach(), need_t)
+    wq, wtq = _quantize_weight(be, weight.detach(), need_t, blocks)
     cache.key, cache.wq, cache.wtq, cache.wq2 = key, wq, wtq, None
     cache.misses += 1
     return wq, wtq
 
 
 def dgrad_weight_operand(backend_name: str, weight: torch.Tensor, need_dgrad: bool, cache: WeightQuantCache | None,
-                         row_seed=None, terms: int = 1):
+                         row_seed=None, terms: int = 1, blocks: str | None = None):
     """(W for fprop, the dgrad operand W^T or None). Normally W^T is the transpose of W's 16x16-block
     quantization (or the 1x16 re-quantization, see _quantize_weight). With MS-EDEN on dgrad
     (``ops.set_ms_eden(True, dgrad=True)``) it is the dequantized fprop weight, transposed and quantized along N
     after the 64-point RHT that the output gradient's row quantization with ``row_seed`` (its row SR seed)
     applies, so that the rotations cancel in dX = (R dY)(R W^T)^T. A stacked [E, N, K] weight gives
     [K, E N] (see ops.stack_transposed). ``terms=2``: the fprop operand is [W | W] (ops.two_term_weight, cached
-    with W), for activations quantized with row_terms=2."""
+    with W), for activations quantized with row_terms=2. ``blocks``: see _quantize_weight."""
     rot = need_dgrad and ops.ms_eden_dgrad()
-    wq, wtq = quantized_weight(weight, need_dgrad and not rot, backend_name, cache)
+    wq, wtq = quantized_weight(weight, need_dgrad and not rot, backend_name, cache, blocks)
     if rot:
         _, wtq = _BACKENDS[backend_name].dual(wq.dequantize(), row=False, col=True,
                                               rht_seed=ops.row_rht_seed(row_seed), col_pad=ALIGN)
@@ -250,22 +254,33 @@ def _weight_grad(ctx, param, dytq, xtq, w_dtype, backend_name: str):
 class _NVFP4LinearFn(torch.autograd.Function):
     """y = [residual +] x W^T [+ bias] in NVFP4, in ``out_dtype`` (promoted with the residual's): the bf16
     GEMM output cast to out_dtype, then bias and residual added (in the GEMM's epilogue on the CUDA
-    backend, bit-identical to reference.linear_epilogue, which the emulated backend runs)."""
+    backend, bit-identical to reference.linear_epilogue, which the emulated backend runs). ``terms`` / ``blocks``:
+    the layer's fprop terms and weight blocks; ``switches``: its recipe's kernel switches (None: process-wide)."""
 
     @staticmethod
     def forward(ctx, x2d, weight, backend_name: str, wgrad_rht: bool, need_dgrad: bool, need_wgrad: bool,
-                fuse_wgrad: bool, wcache, bias=None, residual=None, out_dtype=torch.bfloat16):
+                fuse_wgrad: bool, wcache, bias=None, residual=None, out_dtype=torch.bfloat16, terms: int = 1,
+                blocks: str = "2d", switches=None):
+        prev = enter_switches(switches)
+        try:
+            return _NVFP4LinearFn._forward(ctx, x2d, weight, backend_name, wgrad_rht, need_dgrad, need_wgrad,
+                                           fuse_wgrad, wcache, bias, residual, out_dtype, terms, blocks, switches)
+        finally:
+            exit_switches(prev)
+
+    @staticmethod
+    def _forward(ctx, x2d, weight, backend_name, wgrad_rht, need_dgrad, need_wgrad, fuse_wgrad, wcache, bias,
+                 residual, out_dtype, terms, blocks, switches):
         be = _BACKENDS[backend_name]
         # [dY row SR, dY^T SR, RHT]: drawn once per call; the backward reuses the RHT seed of X^T
         seeds = draw_seeds(3, x2d.device) if need_dgrad or need_wgrad else None
         rht = seeds[2] if need_wgrad and wgrad_rht else None
         # X  -> rowwise for fprop (two terms with ops.set_fprop_terms(2)), and (if wgrad) X^T along tokens, RHT,
         #       zero-padded to ALIGN tokens
-        terms = ops.fprop_terms()
         xq, xtq = be.dual(x2d, col=need_wgrad, rht_seed=rht, col_pad=ALIGN, **({"row_terms": 2} if terms == 2 else {}))
         # W  -> 16x16 tiles ([W | W] for two terms); W^T (exact transpose) for dgrad
         wq, wtq = dgrad_weight_operand(backend_name, weight, need_dgrad, wcache, seeds[0] if need_dgrad else None,
-                                       terms=terms)
+                                       terms=terms, blocks=blocks)
         if backend_name == "cuda" and (bias is not None or residual is not None):
             y = ops.gemm(xq, wq, out_dtype, bias=bias, residual=residual)  # [M, out], epilogue fused
         else:
@@ -282,17 +297,26 @@ class _NVFP4LinearFn(torch.autograd.Function):
         ctx.need_dgrad, ctx.need_wgrad = need_dgrad, need_wgrad
         ctx.param = weight if fuse_wgrad and backend_name == "cuda" else None
         ctx.has_bias = bias is not None
+        ctx.switches = switches
         return y
 
     @staticmethod
     def backward(ctx, dy):
+        prev = enter_switches(ctx.switches)
+        try:
+            return _NVFP4LinearFn._backward(ctx, dy)
+        finally:
+            exit_switches(prev)
+
+    @staticmethod
+    def _backward(ctx, dy):
         be = _BACKENDS[ctx.backend_name]
         saved = list(ctx.saved_tensors)
         nin = ctx.needs_input_grad
         do_dx = ctx.need_dgrad and nin[0]
         do_dw = ctx.need_wgrad and nin[1]
         do_db = ctx.has_bias and nin[8]
-        grads = [None] * 11
+        grads = [None] * 14
         if nin[9]:                                                          # residual: passed through
             grads[9] = dy
         if not (do_dx or do_dw):
@@ -337,11 +361,14 @@ class NVFP4Linear(torch.nn.Linear):
     is unchanged (bit-identical results; saves the weight quantizer on every micro-batch after the first
     under gradient accumulation, at ~1.1 bytes per weight element of memory). See WeightQuantCache for
     exactly when it notices weight updates.
+
+    ``recipe``: the layer's numerics (nvfp4.Recipe), or None (default) to follow the process-wide setting
+    (``ops.set_*`` / ``Recipe.activate``). An attribute: change it with ``nvfp4.set_recipe(model, r)``.
     """
 
     def __init__(self, in_features: int, out_features: int, bias: bool = True, device=None, dtype=None,
                  backend: str = "cuda", wgrad_rht: bool = True, fuse_wgrad_accumulation: bool = False,
-                 cache_weight_quantization: bool = False):
+                 cache_weight_quantization: bool = False, recipe: Recipe | None = None):
         super().__init__(in_features, out_features, bias=bias, device=device, dtype=dtype)
         if in_features % ALIGN or out_features % ALIGN:
             raise ValueError(f"NVFP4Linear needs in/out features divisible by {ALIGN}, got "
@@ -353,6 +380,9 @@ class NVFP4Linear(torch.nn.Linear):
         self.fuse_wgrad_accumulation = fuse_wgrad_accumulation
         self.cache_weight_quantization = cache_weight_quantization
         self.weight_quant_cache = WeightQuantCache()
+        if recipe is not None and not isinstance(recipe, Recipe):
+            raise TypeError(f"recipe must be an nvfp4.Recipe or None, got {type(recipe).__name__}")
+        self.recipe = recipe
 
     @classmethod
     def from_linear(cls, lin: torch.nn.Linear, **kw) -> "NVFP4Linear":
@@ -383,9 +413,11 @@ class NVFP4Linear(torch.nn.Linear):
                and (residual is None or residual.dtype in (torch.bfloat16, torch.float32)))
         bias = self.bias if epi else None
         res2d = residual.reshape(-1, self.out_features) if epi and residual is not None else None
+        terms, blocks = terms_and_blocks(self.recipe)
         y = _NVFP4LinearFn.apply(x2d, self.weight, self.backend, self.wgrad_rht,
                                  grad and x2d.requires_grad, grad and self.weight.requires_grad, fuse,
-                                 weight_cache(self), bias, res2d, out_dtype if epi else torch.bfloat16)
+                                 weight_cache(self), bias, res2d, out_dtype if epi else torch.bfloat16, terms, blocks,
+                                 None if self.recipe is None else self.recipe.switches)
         if not epi:  # e.g. fp16 outputs: cast and add outside
             y = y.to(out_dtype)
             if self.bias is not None:
@@ -396,24 +428,27 @@ class NVFP4Linear(torch.nn.Linear):
     def extra_repr(self) -> str:
         r = super().extra_repr() + f", backend={self.backend}, wgrad_rht={self.wgrad_rht}"
         r += ", fuse_wgrad_accumulation=True" if self.fuse_wgrad_accumulation else ""
-        return r + (", cache_weight_quantization=True" if self.cache_weight_quantization else "")
+        r += ", cache_weight_quantization=True" if self.cache_weight_quantization else ""
+        return r + (f", recipe={self.recipe}" if self.recipe is not None else "")
 
 
 def convert_linears(module: torch.nn.Module, *, skip=(), **kw) -> list[str]:
     """Replace every eligible nn.Linear (dims % 128 == 0, name not starting with any ``skip`` prefix), and
     switch mixture-of-experts layers (nvfp4.moe.MoE, anything with a ``to_nvfp4`` method) to NVFP4 experts
-    with the same keyword arguments (their routers stay as they are).
+    with the same keyword arguments (their routers stay as they are). ``recipe=`` (an nvfp4.Recipe) is given to
+    the converted linear layers; mixture-of-experts layers follow the process-wide recipe (Recipe.activate).
 
     Returns the names of converted modules.
     """
     converted = []
+    moe_kw = {k: v for k, v in kw.items() if k != "recipe"}
     if hasattr(module, "to_nvfp4"):
-        module.to_nvfp4(**kw)
+        module.to_nvfp4(**moe_kw)
         return [""]
     for name, child in list(module.named_modules()):
         if hasattr(child, "to_nvfp4"):
             if child is not module and not any(name.startswith(s) for s in skip):
-                child.to_nvfp4(**kw)
+                child.to_nvfp4(**moe_kw)
                 converted.append(name)
             continue  # a MoE's router is not converted
         for cname, sub in list(child.named_children()):
